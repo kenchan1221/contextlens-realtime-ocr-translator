@@ -1,0 +1,87 @@
+name: ContextLens CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_live_eval:
+        description: "Run live DeepSeek LLM eval (requires DEEPSEEK_API_KEY secret)"
+        type: boolean
+        default: false
+      live_eval_limit:
+        description: "Max cases to run in live eval"
+        type: string
+        default: "20"
+
+jobs:
+  python-and-offline-eval:
+    name: Python Tests & Offline LLM Eval
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install lightweight test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest pydantic PyYAML requests numpy opencv-python-headless
+      - name: Run Python unit tests
+        run: pytest -v tests
+      - name: Run offline Golden Dataset eval & regression checks
+        run: python eval/run_eval.py --mode offline --out eval/reports/offline.json
+      - name: Upload offline eval report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: offline-eval-report
+          path: eval/reports/offline.json
+
+  live-llm-eval:
+    name: Live DeepSeek LLM Eval (Manual)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_eval == true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install eval dependencies
+        run: pip install pydantic PyYAML requests
+      - name: Run live eval (v2 routed)
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          python eval/run_eval.py --mode live --prompt-version v2 \
+            --limit "${{ inputs.live_eval_limit }}" \
+            --out eval/reports/live_v2.json
+      - name: Upload live eval report
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-report
+          path: eval/reports/live_v2.json
+
+  android-build-and-test:
+    name: Android Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run JVM unit tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+      - name: Assemble debug APK
+        run: ./gradlew assembleDebug --no-daemon
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: contextlens-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk

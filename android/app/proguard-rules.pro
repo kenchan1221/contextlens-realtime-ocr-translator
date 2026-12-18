@@ -1,0 +1,7 @@
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** { *** Companion; }
+-keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep,includedescriptorclasses class com.contextlens.translator.data.**$$serializer { *; }
+-keepclassmembers class com.contextlens.translator.data.** { *** Companion; }
+-keepclasseswithmembers class com.contextlens.translator.data.** { kotlinx.serialization.KSerializer serializer(...); }

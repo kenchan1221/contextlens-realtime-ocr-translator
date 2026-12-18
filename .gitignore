@@ -1,0 +1,27 @@
+.env
+.env.*
+!.env.example
+config.yaml
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Android local / build / signing artifacts
+android/local.properties
+android/.gradle/
+android/**/build/
+android/.idea/
+android/*.iml
+android/**/*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+*.hprof
+
+# Generated eval reports
+eval/reports/

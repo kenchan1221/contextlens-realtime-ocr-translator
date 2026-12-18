@@ -1,0 +1,313 @@
+{
+  "schema_version": 1,
+  "id": "korean_casual_v1",
+  "name": "韓文日常／美食／高口語密度網路詞彙庫",
+  "version": "1.0.0",
+  "target_language": "繁體中文（書面語）",
+  "description": "可熱更新、支援社群匯入的通用韓文口語縮寫、美食與生活流行語對照表。",
+  "entity_nicknames": {},
+  "fandom_name": "",
+  "style_instructions": "請使用自然、流暢、準確的標準繁體中文書面語（避免粵語口語字如「係、咁、咗」，亦避免生硬機翻腔）。在維持書面語的前提下，忠實傳達原文的親切、輕鬆、撒嬌、疑惑或幽默語氣；請結合 context 與 reply_to 推斷主詞、時態與肯定／否定立場，切勿把語氣翻反。",
+  "terms": {
+    "두쫀쿠": "杜拜 Q 彈餅乾（두바이 쫀득 쿠키 縮寫）",
+    "파떡치": "蔥年糕烤雞（파＋떡＋치킨 縮寫）",
+    "망빙": "芒果冰沙／芒果刨冰（망고 빙수 縮寫）",
+    "기름떡볶이": "油炒年糕",
+    "볼케이노": "火山烤雞（常見辣味烤雞口味名稱）",
+    "먹잘알": "懂吃的人／美食達人（먹을 줄 잘 아는 사람）",
+    "앙콘": "安可演唱會（앙코르 콘서트 縮寫）",
+    "미팬": "迷你粉絲見面會（미니 팬미팅 縮寫）",
+    "대축제": "大學校慶／大型慶典（대학 축제）",
+    "종강파티": "結業派對／學期結束聚會",
+    "깻잎머리": "芝麻葉瀏海（側分服貼的經典瀏海造型）",
+    "팔랑귀": "耳根子軟、容易聽信他人意見而動搖",
+    "긴가민가": "半信半疑、不太確定、摸不著頭緒",
+    "땅굴": "地洞（常用於『땅굴 파다』指想找地洞鑽進去）",
+    "오운완": "今日運動完成（오늘 운동 완료）",
+    "점메추": "午餐推薦（점심 메뉴 추천）",
+    "저메추": "晚餐推薦（저녁 메뉴 추천）",
+    "아아": "冰美式咖啡（아이스 아메리카노）",
+    "얼죽아": "凍死也要喝冰美式（얼어 죽어도 아이스 아메리카노）",
+    "민초": "薄荷巧克力（민트 초코）",
+    "갓생": "自律充實的美好生活",
+    "느좋": "氛圍很好／很有感覺（느낌 좋다）",
+    "스불재": "自作自受／自找的災難（스스로 불러온 재앙）",
+    "꾸안꾸": "看似隨性實則精心打扮（꾸민 듯 안 꾸민 듯）",
+    "혼밥": "獨自吃飯",
+    "분좋카": "氣氛很好的咖啡廳（분위기 좋은 카페）",
+    "내돈내산": "自費購買、非業配（내 돈 주고 내가 산）",
+    "소확행": "微小而確切的幸福",
+    "중꺾마": "最重要的是永不放棄的心（중요한 것은 꺾이지 않는 마음）",
+    "만반잘부": "很高興認識你，請多多指教（만나서 반가워 잘 부탁해）",
+    "현생": "現實生活（相對追星／網路世界）",
+    "스포": "劇透（Spoiler 縮寫）",
+    "셀카": "自拍",
+    "버블": "bubble（付費聊天平台名稱）",
+    "텅": "空空如也、什麼都沒有（擬態詞）",
+    "붐": "爆紅、掀起熱潮（Boom）",
+    "케미": "默契／化學反應（Chemistry）",
+    "텐션": "情緒高漲度／活力狀態（Tension）",
+    "ㅂㅂ": "掰掰（바이바이 縮寫）",
+    "ㄱㅇㅇ": "好可愛（귀여워 縮寫）",
+    "ㄹㅇ": "真的／確實（리얼 Real 縮寫）",
+    "ㅈㅁㅌ": "超級好吃（존맛탱 縮寫）",
+    "ㅇㅇ": "嗯嗯／好的",
+    "ㄴㄴ": "不不／不行（No No）",
+    "ㅎㅇ": "嗨／你好（Hi）",
+    "ㅅㄱ": "辛苦了（수고）"
+  },
+  "regex_rules": [
+    {
+      "pattern": "(?<![그이저])때지",
+      "replacement": "돼지",
+      "note": "可愛拼法：小豬（避開 그때지/이때지/저때지）",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "먹구시프다",
+      "replacement": "먹고 싶다",
+      "note": "撒嬌連寫",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "시켜묵어",
+      "replacement": "시켜 먹어",
+      "note": "口語／方言風",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "맛있눈",
+      "replacement": "맛있는",
+      "note": "撒嬌拼寫",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "이댜(?=[\\s!?.,~]|$)",
+      "replacement": "이다",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "야딩(?=[\\s!?.,~]|$)",
+      "replacement": "야지",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "거등(?=[\\s!?.,~]|$)",
+      "replacement": "거든",
+      "note": "口語語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "드랑(?=[\\s!?.,~]|$)",
+      "replacement": "더라",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "네잉(?=[\\s!?.,~]|$)",
+      "replacement": "네",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "까잉(?=[\\s!?.,~]|$)",
+      "replacement": "까",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "거양(?=[\\s!?.,~]|$)",
+      "replacement": "거야",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "(?<=[가-힣])꼬야(?=[\\s!?.,~]|$)",
+      "replacement": " 거야",
+      "note": "可愛拼寫",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "(?<=[가-힣])꺼야(?=[\\s!?.,~]|$)",
+      "replacement": " 거야",
+      "note": "口語拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "([가-힣])는뎅(?=[\\s!?.,~]|$)",
+      "replacement": "$1는데",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "보겡(?=[\\s!?.,~]|$)",
+      "replacement": "볼게",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "싶엉(?=[\\s!?.,~]|$)",
+      "replacement": "싶어",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "었엉(?=[\\s!?.,~]|$)",
+      "replacement": "었어",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "았엉(?=[\\s!?.,~]|$)",
+      "replacement": "았어",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "(했|먹었|왔|갔|봤|신기하|좋|귀엽|맛있)당(?=[\\s!?.,~]|$)",
+      "replacement": "$1다",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "같규(?=[\\s!?.,~]|$)",
+      "replacement": "같고",
+      "note": "撒嬌語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "먹구(?=[\\s!?.,~]|$)",
+      "replacement": "먹고",
+      "note": "口語語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "으네요(?=[\\s!?.,~]|$)",
+      "replacement": "네요",
+      "note": "可愛語尾",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "(?<![가-힣])어케(?=[\\s!?.,~]|$)",
+      "replacement": "어떻게",
+      "note": "口語縮寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])마니(?=[\\s!?.,~]|$)",
+      "replacement": "많이",
+      "note": "連音拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])낼(?=[\\s!?.,~]|$)",
+      "replacement": "내일",
+      "note": "縮寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])담날(?=[\\s!?.,~]|$)",
+      "replacement": "다음 날",
+      "note": "縮寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])넘(?=[\\s!?.,~]|$)",
+      "replacement": "너무",
+      "note": "縮寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])조아",
+      "replacement": "좋아",
+      "note": "可愛拼寫",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "(?<![가-힣])얼렁(?=[\\s가-힣!?.,~]|$)",
+      "replacement": "얼른",
+      "note": "口語拼寫",
+      "tone_cue": "aegyo"
+    },
+    {
+      "pattern": "(?<![가-힣])그치만(?=[\\s!?.,~]|$)",
+      "replacement": "그렇지만",
+      "note": "口語縮寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])암튼(?=[\\s!?.,~]|$)",
+      "replacement": "아무튼",
+      "note": "口語縮寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])머야(?=[\\s!?.,~]|$)",
+      "replacement": "뭐야",
+      "note": "口語拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])머해(?=[\\s!?.,~]|$)",
+      "replacement": "뭐 해",
+      "note": "口語拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])마자요(?=[\\s!?.,~]|$)",
+      "replacement": "맞아요",
+      "note": "連音拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])마자(?=[\\s!?.,~]|$)",
+      "replacement": "맞아",
+      "note": "連音拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])응안돼(?=[\\s!?.,~]|$)",
+      "replacement": "응 안 돼",
+      "note": "連寫斷詞",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<![가-힣])그건됨(?=[\\s!?.,~]|$)",
+      "replacement": "그건 돼",
+      "note": "口語終結",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "인가바(?=[\\s!?.,~]|$)",
+      "replacement": "인가 봐",
+      "note": "口語拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "(?<=[가-힣])나바(?=[\\s!?.,~]|$)",
+      "replacement": "나 봐",
+      "note": "口語拼寫",
+      "tone_cue": "casual"
+    },
+    {
+      "pattern": "시라요(?=[\\s!?.,~]|$)",
+      "replacement": "세요",
+      "note": "俏皮語尾",
+      "tone_cue": "playful"
+    },
+    {
+      "pattern": "아{2,}\\s*ㅏ+\\s*아+",
+      "replacement": "아아아",
+      "note": "壓縮長嘆／尖叫",
+      "tone_cue": "excited"
+    },
+    {
+      "pattern": "(?<=[가-힣])슴다(?=[\\s!?.,~]|$)",
+      "replacement": "습니다",
+      "note": "口語可愛語尾",
+      "tone_cue": "playful"
+    }
+  ]
+}

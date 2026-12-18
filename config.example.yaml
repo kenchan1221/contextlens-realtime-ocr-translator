@@ -1,0 +1,64 @@
+# ContextLens / Bubble Translator 設定檔
+# API 金鑰建議放在同目錄的 .env 檔（DEEPSEEK_API_KEY=...），避免誤傳設定檔。
+
+deepseek:
+  model: deepseek-flash
+  # deepseek-flash 預設開啟 high 思考模式；設為 "none" 可維持低延遲即時翻譯（可選 none / low / high / max）
+  reasoning_effort: none
+  temperature: 0.2
+  timeout_seconds: 25.0
+  max_retries: 2
+  # 連發短句時附帶的近期對話上下文則數（僅供參考，不輸出）
+  context_window: 12
+  base_url: https://api.deepseek.com
+
+target_window:
+  process_names:
+    - YourPhoneAppProxyHost.exe
+  # Microsoft Phone Link 內實際顯示 Android 投影畫面的 WinUI 3 子視窗
+  display_child_class: app_proxy_display_window_winui3
+  # 留空代表自動匹配任何 Phone Link 投影視窗（無論全螢幕投影或單開 JYP bubble）
+  title_keywords: []
+
+capture:
+  poll_interval_ms: 100
+  settle_delay_ms: 220
+  diff_threshold: 2.0
+  scroll_threshold: 5.5
+  # 預設只翻譯左側藝人氣泡，不翻譯右側自己發送的訊息
+  translate_user_messages: false
+  # 本機保留氣泡內的彩色 emoji 小圖（不會傳送任何圖片給 API）
+  preserve_emojis: true
+
+ocr:
+  backend: rapidocr
+  upscale_factor: 2.5
+  min_confidence: 0.25
+  # 只翻譯包含韓文字母（含 ㅋㅋㅋ／ㅠㅠ／ㅃㅃ 等子音）的氣泡，自動略過純數字與語音秒數
+  require_hangul: true
+  ocr_cache_size: 400
+
+overlay:
+  # overlay（原地覆蓋）| sidecar（伴隨側欄）| hybrid（覆蓋＋側欄）
+  display_mode: overlay
+  font_family: Microsoft JhengHei UI
+  # 文字過長時最多縮小的字級比例（0.78 = 原字級的 78%）
+  min_font_ratio: 0.78
+  # 向右側空白延展氣泡時的最大寬度（佔聊天區寬度比例）
+  max_bubble_width_ratio: 0.76
+  min_vertical_gap_px: 4
+  opacity: 1.0
+  # 按住 peek_key 時的覆蓋層透明度，方便一秒對照韓文原文
+  peek_opacity: 0.12
+  # alt | ctrl | shift | none
+  peek_key: alt
+  show_overflow_badge: true
+  show_notes_dot: true
+  hotkeys:
+    toggle_overlay: ctrl+shift+t
+    force_rescan: ctrl+shift+r
+    cycle_mode: ctrl+shift+s
+
+active_profile: default
+profiles_dir: profiles
+cache_max_entries: 600

@@ -1,0 +1,1572 @@
+package com.contextlens.translator
+
+import android.Manifest
+import android.app.Activity
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.contextlens.translator.data.OverlayDisplayMode
+import com.contextlens.translator.data.RuntimeSettings
+import com.contextlens.translator.data.SlangNote
+import com.contextlens.translator.data.db.MessageEntity
+import com.contextlens.translator.data.db.RoomSummary
+import com.contextlens.translator.nlp.ArtistNormalizer
+import com.contextlens.translator.service.TranslatorOverlayService
+import com.contextlens.translator.ui.theme.ContextLensTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val app = application as ContextLensApp
+        setContent {
+            ContextLensTheme {
+                ContextLensRoot(app = app)
+            }
+        }
+    }
+}
+
+private fun hasNotificationPermission(ctx: Context): Boolean {
+    val nm = ctx.getSystemService(android.app.NotificationManager::class.java)
+    if (nm != null && !nm.areNotificationsEnabled()) return false
+    return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ContextLensRoot(app: ContextLensApp) {
+    val ctx = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val overlayState by TranslatorOverlayService.state.collectAsState()
+
+    var tab by remember { mutableIntStateOf(0) }
+    var settings by remember { mutableStateOf(app.settingsStore.load()) }
+    var glossaryPack by remember { mutableStateOf(app.glossaryEngine.currentPack()) }
+    var cacheCount by remember { mutableIntStateOf(0) }
+    var showConsent by remember { mutableStateOf(false) }
+    var canOverlay by remember { mutableStateOf(Settings.canDrawOverlays(ctx)) }
+    var canNotify by remember { mutableStateOf(hasNotificationPermission(ctx)) }
+    var pendingStartAfterNotif by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        app.coordinator.ensureSession(glossaryPack.id)
+        cacheCount = app.coordinator.cacheCount()
+    }
+
+    DisposableEffect(lifecycleOwner, overlayState.isRunning) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                canOverlay = Settings.canDrawOverlays(ctx)
+                val nowNotify = hasNotificationPermission(ctx)
+                val newlyGranted = nowNotify && !canNotify
+                canNotify = nowNotify
+                if (newlyGranted && overlayState.isRunning) {
+                    ctx.startService(
+                        Intent(ctx, TranslatorOverlayService::class.java).apply {
+                            action = TranslatorOverlayService.ACTION_RELOAD_SETTINGS
+                        }
+                    )
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val overlayPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        canOverlay = Settings.canDrawOverlays(ctx)
+    }
+
+    val projectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            val svc = Intent(ctx, TranslatorOverlayService::class.java).apply {
+                action = TranslatorOverlayService.ACTION_START
+                putExtra(TranslatorOverlayService.EXTRA_RESULT_CODE, res.resultCode)
+                putExtra(TranslatorOverlayService.EXTRA_RESULT_DATA, res.data)
+            }
+            ContextCompat.startForegroundService(ctx, svc)
+        } else {
+            Toast.makeText(ctx, "已取消螢幕擷取授權", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun requestScreenProjection() {
+        val mgr = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        projectionLauncher.launch(mgr.createScreenCaptureIntent())
+    }
+
+    // Request POST_NOTIFICATIONS sequentially BEFORE MediaProjection so the two system dialogs never preempt each other
+    val notifLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        canNotify = granted || hasNotificationPermission(ctx)
+        if (pendingStartAfterNotif) {
+            pendingStartAfterNotif = false
+            if (!canNotify) {
+                Toast.makeText(ctx, "未開啟通知權限，頂部「暫停／結束」開關將無法顯示", Toast.LENGTH_LONG).show()
+            }
+            requestScreenProjection()
+        }
+    }
+
+    fun openNotificationSettings() {
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+        } else {
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+        }
+        runCatching { ctx.startActivity(intent) }
+    }
+
+    fun launchProjectionFlow() {
+        canOverlay = Settings.canDrawOverlays(ctx)
+        if (!canOverlay) {
+            val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+            overlayPermLauncher.launch(i)
+            return
+        }
+        canNotify = hasNotificationPermission(ctx)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !canNotify) {
+            pendingStartAfterNotif = true
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        requestScreenProjection()
+    }
+
+    fun onStartClicked() {
+        if (!app.settingsStore.hasAcceptedConsent()) {
+            showConsent = true
+            return
+        }
+        if (settings.apiKey.isBlank()) {
+            Toast.makeText(ctx, "請先到「設定」填入 DEEPSEEK_API_KEY", Toast.LENGTH_LONG).show()
+            tab = 3
+            return
+        }
+        launchProjectionFlow()
+    }
+
+    fun notifyServiceReload() {
+        if (overlayState.isRunning) {
+            ctx.startService(
+                Intent(ctx, TranslatorOverlayService::class.java).apply {
+                    action = TranslatorOverlayService.ACTION_RELOAD_SETTINGS
+                }
+            )
+        }
+    }
+
+    if (showConsent) {
+        AlertDialog(
+            onDismissRequest = { showConsent = false },
+            title = { Text("隱私與使用告知") },
+            text = {
+                Text(
+                    "ContextLens 使用 Android 官方 MediaProjection 在記憶體內擷取畫面，" +
+                        "並由本機 ML Kit 進行離線韓／中文 OCR。\n\n" +
+                        "• 不會儲存截圖至相簿，亦不上傳任何圖片或語音。\n" +
+                        "• 辨識出的純文字與近期對話脈絡會傳送至你設定的 DeepSeek API（預設 deepseek-flash）。\n" +
+                        "• 翻譯結果與快取僅存於本機 SQLite，可隨時一鍵清除。\n" +
+                        "• 請勿散播受版權保護的付費內容。",
+                    fontSize = 13.5.sp,
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    app.settingsStore.setAcceptedConsent(true)
+                    showConsent = false
+                    onStartClicked()
+                }) { Text("同意並繼續") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConsent = false }) { Text("取消") }
+            },
+        )
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("ContextLens", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Text("語境感知 AI 螢幕翻譯（純文字模式）", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
+            )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                NavigationBarItem(selected = tab == 0, onClick = { tab = 0; canOverlay = Settings.canDrawOverlays(ctx); canNotify = hasNotificationPermission(ctx) }, icon = { Icon(Icons.Default.Home, null) }, label = { Text("主頁") })
+                NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Book, null) }, label = { Text("詞彙庫") })
+                NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Icon(Icons.Default.History, null) }, label = { Text("紀錄") })
+                NavigationBarItem(selected = tab == 3, onClick = { tab = 3; scope.launch { cacheCount = app.coordinator.cacheCount() } }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("設定") })
+            }
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            when (tab) {
+                0 -> HomeTab(
+                    isRunning = overlayState.isRunning,
+                    isPaused = overlayState.isPaused,
+                    isKeyboardOpen = overlayState.isKeyboardOpen,
+                    activeArtistName = overlayState.activeArtistName,
+                    statusText = overlayState.statusText,
+                    lastRoute = overlayState.lastRouteLabel,
+                    lastLatencyMs = overlayState.lastLatencyMs,
+                    cacheHits = overlayState.cacheHits,
+                    apiCalls = overlayState.apiCalls,
+                    charsSaved = overlayState.totalCharsSaved,
+                    canOverlay = canOverlay,
+                    canNotify = canNotify,
+                    hasApiKey = settings.apiKey.isNotBlank(),
+                    displayMode = settings.displayMode,
+                    onStart = { onStartClicked() },
+                    onStop = {
+                        ctx.startService(
+                            Intent(ctx, TranslatorOverlayService::class.java).apply {
+                                action = TranslatorOverlayService.ACTION_STOP
+                            }
+                        )
+                    },
+                    onGrantOverlay = {
+                        val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
+                        overlayPermLauncher.launch(i)
+                    },
+                    onGrantNotify = { openNotificationSettings() },
+                    onDisplayModeChange = { mode ->
+                        settings = settings.copy(displayMode = mode)
+                        app.settingsStore.updateDisplayMode(mode)
+                        notifyServiceReload()
+                    },
+                )
+
+                1 -> GlossaryTab(
+                    app = app,
+                    pack = glossaryPack,
+                    onPackUpdated = { updated ->
+                        glossaryPack = updated
+                        settings = settings.copy(activeGlossaryId = updated.id)
+                        app.settingsStore.save(settings)
+                        notifyServiceReload()
+                    },
+                )
+
+                2 -> HistoryTab(
+                    app = app,
+                    onClearHistory = {
+                        scope.launch {
+                            app.coordinator.clearHistory()
+                            Toast.makeText(ctx, "已清空全部 Artist 對話紀錄", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+
+                3 -> SettingsTab(
+                    initial = settings,
+                    cacheCount = cacheCount,
+                    onSave = { updated ->
+                        settings = updated
+                        app.settingsStore.save(updated)
+                        notifyServiceReload()
+                        Toast.makeText(ctx, "設定已儲存並套用", Toast.LENGTH_SHORT).show()
+                    },
+                    onClearCache = {
+                        scope.launch {
+                            app.coordinator.clearCache()
+                            cacheCount = app.coordinator.cacheCount()
+                            Toast.makeText(ctx, "已清除 SQLite 翻譯快取", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeTab(
+    isRunning: Boolean,
+    isPaused: Boolean,
+    isKeyboardOpen: Boolean,
+    activeArtistName: String,
+    statusText: String,
+    lastRoute: String,
+    lastLatencyMs: Long,
+    cacheHits: Int,
+    apiCalls: Int,
+    charsSaved: Int,
+    canOverlay: Boolean,
+    canNotify: Boolean,
+    hasApiKey: Boolean,
+    displayMode: OverlayDisplayMode,
+    onStart: () -> Unit,
+    onStop: () -> Unit,
+    onGrantOverlay: () -> Unit,
+    onGrantNotify: () -> Unit,
+    onDisplayModeChange: (OverlayDisplayMode) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = when {
+                        isRunning && isPaused -> "⏸ 已暫停（可於頂部通知點「開啟」）"
+                        isRunning && isKeyboardOpen -> "⌨ 鍵盤開啟中（點懸浮球「韓」翻回覆）"
+                        isRunning -> "● 自動翻譯執行中"
+                        else -> "○ 尚未啟動"
+                    },
+                    color = when {
+                        isRunning && isPaused -> Color(0xFFF5B963)
+                        isRunning && isKeyboardOpen -> Color(0xFFA78BFA)
+                        isRunning -> Color(0xFF5CE1A0)
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                )
+                Text(statusText, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
+                if (isRunning && activeArtistName.isNotBlank()) {
+                    Text(
+                        "目前聊天室：$activeArtistName",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
+                if (lastRoute.isNotBlank()) {
+                    Text(
+                        "上次路由：$lastRoute" + if (lastLatencyMs > 0) " · ${lastLatencyMs}ms" else "",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Button(
+                    onClick = if (isRunning) onStop else onStart,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    ),
+                ) {
+                    Icon(if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow, null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isRunning) "停止翻譯服務" else "啟動自動翻譯", fontWeight = FontWeight.Bold)
+                }
+                if (!canOverlay) {
+                    OutlinedButton(onClick = onGrantOverlay, modifier = Modifier.fillMaxWidth()) {
+                        Text("先授權「顯示在其他應用程式上層」")
+                    }
+                }
+                if (!canNotify) {
+                    OutlinedButton(onClick = onGrantNotify, modifier = Modifier.fillMaxWidth()) {
+                        Text("先授權「通知權限」（顯示頂部暫停／結束開關）")
+                    }
+                }
+                if (!hasApiKey) {
+                    Text(
+                        "尚未設定 DeepSeek API Key，請先至「設定」分頁填入。",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("本次階段效能統計", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    StatCell("快取命中", "$cacheHits")
+                    StatCell("API 呼叫", "$apiCalls")
+                    val total = cacheHits + apiCalls
+                    val rate = if (total > 0) "${(cacheHits * 100) / total}%" else "—"
+                    StatCell("快取率", rate)
+                    StatCell("壓縮字元", "$charsSaved")
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("顯示模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OverlayDisplayMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = displayMode == mode,
+                            onClick = { onDisplayModeChange(mode) },
+                            label = { Text(mode.label, fontSize = 12.sp) },
+                        )
+                    }
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("懸浮球與鍵盤回覆手勢", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text("• 自動翻譯：畫面停止滑動後自動偵測並覆蓋翻譯（滑動時自動收起，無需手動觸發）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 開啟鍵盤時：自動暫停翻譯並收起覆蓋，懸浮球變為紫色「韓」；點一下即可讀取輸入框文字並依近期上下文翻成自然韓文（禮貌敬語／親切半語，一鍵複製貼上）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 未開鍵盤點「譯」：隱藏／恢復覆蓋；長按偷看全部原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 雙擊懸浮球或氣泡：展開譯文與語氣、梗註解卡片（內含「回覆翻韓」備用入口）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 點擊／長按單則氣泡：偷看該句韓文原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 頂部通知欄：提供「暫停／開啟」與「結束」按鈕，暫停後免重複授權投放", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCell(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = MaterialTheme.colorScheme.primary)
+        Text(label, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun GlossaryTab(
+    app: ContextLensApp,
+    pack: com.contextlens.translator.data.GlossaryPack,
+    onPackUpdated: (com.contextlens.translator.data.GlossaryPack) -> Unit,
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var url by remember { mutableStateOf(app.settingsStore.getLastGlossaryUrl()) }
+    var newTerm by remember { mutableStateOf("") }
+    var newMeaning by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    var loadingUrl by remember { mutableStateOf(false) }
+
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                val raw = ctx.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: error("無法讀取檔案")
+                val updated = app.glossaryEngine.parseAndActivate(raw, persist = true)
+                onPackUpdated(updated)
+                Toast.makeText(ctx, "已匯入：${updated.name}（${updated.terms.size} 詞）", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(ctx, "匯入失敗：${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val entries = remember(pack.terms, query) {
+        val q = query.trim().lowercase()
+        pack.terms.entries
+            .filter { q.isEmpty() || it.key.lowercase().contains(q) || it.value.lowercase().contains(q) }
+            .sortedBy { it.key }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${pack.name}  v${pack.version}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("詞彙：${pack.terms.size} 條 · 正則標準化規則：${pack.regexRules.size} 條", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/*")) }) {
+                            Text("匯入 JSON")
+                        }
+                        OutlinedButton(onClick = {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "${pack.id}.json")
+                                putExtra(Intent.EXTRA_TEXT, app.glossaryEngine.exportActiveJson())
+                            }
+                            ctx.startActivity(Intent.createChooser(send, "分享詞彙庫 JSON"))
+                        }) { Text("匯出分享") }
+                    }
+                    OutlinedTextField(
+                        value = url,
+                        onValueChange = { url = it },
+                        label = { Text("HTTPS 熱更新網址（選填）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Button(
+                        enabled = !loadingUrl && url.trim().startsWith("https://"),
+                        onClick = {
+                            loadingUrl = true
+                            app.settingsStore.setLastGlossaryUrl(url)
+                            scope.launch {
+                                runCatching { app.glossaryEngine.fetchFromHttpsUrl(url) }
+                                    .onSuccess {
+                                        onPackUpdated(it)
+                                        Toast.makeText(ctx, "熱更新完成：${it.terms.size} 詞", Toast.LENGTH_SHORT).show()
+                                    }
+                                    .onFailure {
+                                        Toast.makeText(ctx, "更新失敗：${it.message}", Toast.LENGTH_LONG).show()
+                                    }
+                                loadingUrl = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (loadingUrl) "下載中…" else "從網址熱更新詞彙庫") }
+                }
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("新增自訂詞彙／暱稱", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = newTerm, onValueChange = { newTerm = it }, label = { Text("韓文詞") }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = newMeaning, onValueChange = { newMeaning = it }, label = { Text("中文解釋") }, singleLine = true, modifier = Modifier.weight(1.4f))
+                    }
+                    Button(
+                        enabled = newTerm.isNotBlank() && newMeaning.isNotBlank(),
+                        onClick = {
+                            onPackUpdated(app.glossaryEngine.upsertTerm(newTerm, newMeaning))
+                            newTerm = ""; newMeaning = ""
+                        },
+                    ) { Text("加入詞彙庫") }
+                }
+            }
+        }
+        item {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text("搜尋詞彙（共 ${entries.size} 條）") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        items(entries, key = { it.key }) { (term, meaning) ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(term, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, color = MaterialTheme.colorScheme.primary)
+                    Text(meaning, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface)
+                }
+                IconButton(onClick = { onPackUpdated(app.glossaryEngine.removeTerm(term)) }) {
+                    Icon(Icons.Default.Delete, contentDescription = "刪除", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+private val AVATAR_PALETTE = listOf(
+    Color(0xFF4C8DF6),
+    Color(0xFF8B6CF6),
+    Color(0xFFE06C9F),
+    Color(0xFF34B399),
+    Color(0xFFF09A4A),
+    Color(0xFF47B5D6),
+    Color(0xFFA3B842),
+    Color(0xFFEC7063),
+)
+
+@Composable
+private fun ArtistAvatar(name: String, key: String, sizeDp: Int = 44) {
+    val bg = AVATAR_PALETTE[abs(key.hashCode()) % AVATAR_PALETTE.size]
+    val initial = name.trim().firstOrNull()?.uppercase() ?: "?"
+    Box(
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .clip(CircleShape)
+            .background(bg),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = initial,
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = (sizeDp * 0.40f).sp,
+        )
+    }
+}
+
+private fun formatRoomDateHeader(dateStr: String): String =
+    dateStr.replace('-', '/')
+
+/**
+ * Automatically saves an exported UTF-8 JSON file into `Download/ContextLens/<fileName>` via
+ * Android's official MediaStore.Downloads API (API 29+, zero extra storage permissions needed).
+ */
+private suspend fun saveJsonToDownloads(ctx: Context, fileName: String, jsonContent: String): Result<String> =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ContextLens")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = ctx.contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("無法建立下載檔案")
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(jsonContent.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: error("無法寫入檔案串流")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            "Download/ContextLens/$fileName"
+        }
+    }
+
+@Composable
+private fun HistoryTab(
+    app: ContextLensApp,
+    onClearHistory: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val rooms by app.coordinator.observeRoomSummaries().collectAsState(initial = emptyList())
+
+    var selectedRoomId by remember { mutableStateOf<Long?>(null) }
+    val selectedRoom = rooms.firstOrNull { it.id == selectedRoomId }
+
+    var renameTarget by remember { mutableStateOf<RoomSummary?>(null) }
+    var mergeSource by remember { mutableStateOf<RoomSummary?>(null) }
+    var deleteTarget by remember { mutableStateOf<RoomSummary?>(null) }
+    var showClearAllConfirm by remember { mutableStateOf(false) }
+
+    renameTarget?.let { target ->
+        var text by remember(target.id) { mutableStateOf(target.effectiveName) }
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("重新命名聊天室") },
+            text = {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("顯示名稱") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = text.isNotBlank(),
+                    onClick = {
+                        scope.launch {
+                            app.coordinator.renameRoom(target.id, text)
+                            Toast.makeText(ctx, "已更新名稱為「${text.trim()}」", Toast.LENGTH_SHORT).show()
+                        }
+                        renameTarget = null
+                    },
+                ) { Text("儲存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            },
+        )
+    }
+
+    mergeSource?.let { src ->
+        val candidates = rooms.filter { it.id != src.id }
+        AlertDialog(
+            onDismissRequest = { mergeSource = null },
+            title = { Text("合併聊天室") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val totalMove = src.messageCount + src.pendingCount
+                    Text(
+                        "將「${src.effectiveName}」的 $totalMove 則訊息（含待校正）合併至下方目標聊天室（會自動去重並記住舊名稱作為別名）：",
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    LazyColumn(
+                        modifier = Modifier.height((minOf(candidates.size, 5) * 58).dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(candidates, key = { it.id }) { dst ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable {
+                                        scope.launch {
+                                            app.coordinator.mergeRooms(src.id, dst.id)
+                                            if (selectedRoomId == src.id) selectedRoomId = dst.id
+                                            Toast.makeText(ctx, "已合併至「${dst.effectiveName}」", Toast.LENGTH_SHORT).show()
+                                        }
+                                        mergeSource = null
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ArtistAvatar(dst.effectiveName, dst.artistKey, sizeDp = 34)
+                                Spacer(Modifier.width(10.dp))
+                                Text(dst.effectiveName, fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text("${dst.messageCount} 則", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { mergeSource = null }) { Text("取消") }
+            },
+        )
+    }
+
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("刪除「${target.effectiveName}」？") },
+            text = {
+                val desc = if (target.pendingCount > 0) {
+                    "正式 ${target.messageCount} 則 ＋ 待校正 ${target.pendingCount} 則"
+                } else {
+                    "${target.messageCount} 則"
+                }
+                Text("此操作會刪除該聊天室內的 $desc 本地翻譯紀錄（不影響原 App）。", fontSize = 13.sp)
+            },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        scope.launch {
+                            app.coordinator.deleteRoom(target.id)
+                            if (selectedRoomId == target.id) selectedRoomId = null
+                            Toast.makeText(ctx, "已刪除「${target.effectiveName}」", Toast.LENGTH_SHORT).show()
+                        }
+                        deleteTarget = null
+                    },
+                ) { Text("刪除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showClearAllConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearAllConfirm = false },
+            title = { Text("清空全部對話紀錄？") },
+            text = { Text("將刪除所有 Artist 聊天室與本地歷史訊息（不影響翻譯快取與詞彙庫）。", fontSize = 13.sp) },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                    onClick = {
+                        showClearAllConfirm = false
+                        selectedRoomId = null
+                        onClearHistory()
+                    },
+                ) { Text("全部清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllConfirm = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (selectedRoom == null) {
+        // Level 1: Artist Chatroom List
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    "Artist 聊天室（${rooms.size}）",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                )
+                if (rooms.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        TextButton(onClick = {
+                            scope.launch {
+                                val (fileName, jsonText) = app.coordinator.exportAllRoomsJson()
+                                saveJsonToDownloads(ctx, fileName, jsonText)
+                                    .onSuccess { path ->
+                                        Toast.makeText(ctx, "已儲存：$path", Toast.LENGTH_LONG).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(ctx, "匯出失敗：${err.message}", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                        }) {
+                            Text("匯出 JSON", fontSize = 12.sp)
+                        }
+                        TextButton(onClick = { showClearAllConfirm = true }) {
+                            Text("清空全部", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            if (rooms.isEmpty()) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "尚無對話紀錄。\n\n啟動自動翻譯並開啟聊天室後，系統會依頂部標題自動為每位 Artist 建立專屬房間。嚴格模式下，只有讀到日期分隔線或接上正式紀錄錨點的訊息才會寫入正式時間軸；其餘會先收進該房間的「待校正」批次，滑到日期線會自動歸位，也可一鍵手動選日期。",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            } else {
+                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(rooms, key = { it.id }) { room ->
+                        var menuOpen by remember { mutableStateOf(false) }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedRoomId = room.id },
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ArtistAvatar(room.effectiveName, room.artistKey, sizeDp = 44)
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = room.effectiveName,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    val preview = room.lastTranslation.orEmpty().ifBlank {
+                                        if (room.pendingCount > 0) "${room.pendingCount} 則待確認日期（點此校正）" else "（無內容）"
+                                    }
+                                    Text(
+                                        text = preview,
+                                        fontSize = 12.5.sp,
+                                        color = if (room.lastTranslation.isNullOrBlank() && room.pendingCount > 0) Color(0xFFF5B963) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Column(horizontalAlignment = Alignment.End) {
+                                    val timeLabel = ArtistNormalizer.formatTimeMin(room.lastSentTimeMin)
+                                    if (timeLabel.isNotEmpty()) {
+                                        Text(timeLabel, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        Spacer(Modifier.height(4.dp))
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        if (room.pendingCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(Color(0x2EF5B963))
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            ) {
+                                                Text(
+                                                    "待校正 ${room.pendingCount}",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Color(0xFFF5B963),
+                                                )
+                                            }
+                                        }
+                                        if (room.messageCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f))
+                                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                                            ) {
+                                                Text(
+                                                    "${room.messageCount}",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                Box {
+                                    IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(32.dp)) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "更多", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                        DropdownMenuItem(text = { Text("重新命名") }, onClick = { menuOpen = false; renameTarget = room })
+                                        DropdownMenuItem(
+                                            text = { Text("合併到其他聊天室") },
+                                            enabled = rooms.size >= 2,
+                                            onClick = { menuOpen = false; mergeSource = room },
+                                        )
+                                        DropdownMenuItem(text = { Text("刪除聊天室") }, onClick = { menuOpen = false; deleteTarget = room })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Level 2: Single Artist Chatroom Detail (default old -> new, toggleable)
+        ArtistRoomDetail(
+            app = app,
+            room = selectedRoom,
+            canMerge = rooms.size >= 2,
+            onBack = { selectedRoomId = null },
+            onRename = { renameTarget = selectedRoom },
+            onMerge = { mergeSource = selectedRoom },
+            onDelete = { deleteTarget = selectedRoom },
+        )
+    }
+}
+
+private data class PendingBatchUi(
+    val batchId: Long,
+    val messages: List<MessageEntity>,
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ArtistRoomDetail(
+    app: ContextLensApp,
+    room: RoomSummary,
+    canMerge: Boolean,
+    onBack: () -> Unit,
+    onRename: () -> Unit,
+    onMerge: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    BackHandler { onBack() }
+
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val json = remember { Json { ignoreUnknownKeys = true } }
+    var ascending by remember(room.id) { mutableStateOf(true) }
+    var menuOpen by remember { mutableStateOf(false) }
+    var showPendingSheet by remember(room.id) { mutableStateOf(false) }
+    val messages: List<MessageEntity> by app.coordinator
+        .observeMessages(room.id, ascending = ascending)
+        .collectAsState(initial = emptyList())
+    val pendingRaw: List<MessageEntity> by app.coordinator
+        .observePendingMessages(room.id)
+        .collectAsState(initial = emptyList())
+    val pendingBatches = remember(pendingRaw) {
+        pendingRaw
+            .filter { it.pendingBatchId != null }
+            .groupBy { it.pendingBatchId!! }
+            .entries
+            .sortedByDescending { it.key }
+            .map { PendingBatchUi(it.key, it.value) }
+    }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(room.id, ascending, messages.isNotEmpty()) {
+        if (messages.isNotEmpty()) {
+            if (ascending) listState.scrollToItem(messages.lastIndex)
+            else listState.scrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(pendingBatches.isEmpty()) {
+        if (pendingBatches.isEmpty()) showPendingSheet = false
+    }
+
+    if (showPendingSheet && pendingBatches.isNotEmpty()) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showPendingSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.background,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 24.dp),
+            ) {
+                Text(
+                    "待確認日期（${pendingBatches.size} 批 · ${pendingRaw.size} 則）",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    "在原 App 滑過該日日期線會自動歸位；或直接點下方指定日期：",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().height((minOf(pendingBatches.size, 3) * 210).coerceAtLeast(220).dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    itemsIndexed(pendingBatches, key = { _, b -> b.batchId }) { idx, batch ->
+                        var expanded by remember(batch.batchId) { mutableStateOf(false) }
+                        val firstTime = ArtistNormalizer.formatTimeMin(batch.messages.firstNotNullOfOrNull { it.sentTimeMin })
+                        val lastTime = ArtistNormalizer.formatTimeMin(batch.messages.lastOrNull { it.sentTimeMin != null }?.sentTimeMin)
+                        val spanLabel = when {
+                            firstTime.isNotEmpty() && lastTime.isNotEmpty() && firstTime != lastTime -> "$firstTime–$lastTime"
+                            firstTime.isNotEmpty() -> firstTime
+                            else -> "未讀到時間"
+                        }
+
+                        fun assignDate(dateStr: String) {
+                            scope.launch {
+                                val moved = app.coordinator.assignPendingBatchDate(room.id, batch.batchId, dateStr)
+                                Toast.makeText(ctx, "已歸入 ${dateStr.replace('-', '/')}（$moved 則）", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+
+                        fun pickDate() {
+                            val init = java.time.LocalDate.now().minusDays(1)
+                            val dlg = android.app.DatePickerDialog(
+                                ctx,
+                                { _, y, m, d ->
+                                    assignDate(java.time.LocalDate.of(y, m + 1, d).toString())
+                                },
+                                init.year,
+                                init.monthValue - 1,
+                                init.dayOfMonth,
+                            )
+                            dlg.datePicker.maxDate = System.currentTimeMillis()
+                            dlg.show()
+                        }
+
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "批次 ${idx + 1} · $spanLabel · 共 ${batch.messages.size} 則",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 12.5.sp,
+                                        color = Color(0xFFF5B963),
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (batch.messages.size > 2) {
+                                        TextButton(onClick = { expanded = !expanded }) {
+                                            Text(if (expanded) "收合" else "展開", fontSize = 11.5.sp)
+                                        }
+                                    }
+                                }
+                                val shown = if (expanded) batch.messages else batch.messages.take(2)
+                                shown.forEach { m ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                                            .padding(horizontal = 9.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.Bottom,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(m.translation, fontSize = 13.sp, maxLines = if (expanded) 10 else 2, overflow = TextOverflow.Ellipsis)
+                                            Text(m.sourceText, fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                        val tl = ArtistNormalizer.formatTimeMin(m.sentTimeMin)
+                                        if (tl.isNotEmpty()) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(tl, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+                                if (!expanded && batch.messages.size > 2) {
+                                    Text(
+                                        "… 還有 ${batch.messages.size - 2} 則（點「展開」檢視全文）",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.height(2.dp))
+                                val btnPad = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { assignDate(java.time.LocalDate.now().toString()) },
+                                        contentPadding = btnPad,
+                                        modifier = Modifier.height(34.dp),
+                                    ) { Text("今天", fontSize = 11.5.sp) }
+                                    OutlinedButton(
+                                        onClick = { assignDate(java.time.LocalDate.now().minusDays(1).toString()) },
+                                        contentPadding = btnPad,
+                                        modifier = Modifier.height(34.dp),
+                                    ) { Text("昨天", fontSize = 11.5.sp) }
+                                    Button(
+                                        onClick = { pickDate() },
+                                        contentPadding = btnPad,
+                                        modifier = Modifier.height(34.dp),
+                                    ) { Text("選日期", fontSize = 11.5.sp) }
+                                    Spacer(Modifier.weight(1f))
+                                    IconButton(
+                                        modifier = Modifier.size(34.dp),
+                                        onClick = {
+                                            scope.launch {
+                                                app.coordinator.discardPendingBatch(room.id, batch.batchId)
+                                                Toast.makeText(ctx, "已刪除該待校正批次", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.Delete, contentDescription = "刪除批次", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(19.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+            }
+            ArtistAvatar(room.effectiveName, room.artistKey, sizeDp = 34)
+            Spacer(Modifier.width(10.dp))
+            Column(
+                modifier = Modifier.weight(1f).clickable { onRename() },
+            ) {
+                Text(
+                    room.effectiveName,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val sub = if (room.pendingCount > 0) {
+                    "正式 ${room.messageCount} 則 · 待校正 ${room.pendingCount} 則"
+                } else {
+                    "共 ${room.messageCount} 則 · 點名稱可改名"
+                }
+                Text(sub, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextButton(onClick = { ascending = !ascending }) {
+                Icon(Icons.Default.SwapVert, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(2.dp))
+                Text(if (ascending) "舊→新" else "新→舊", fontSize = 12.sp)
+            }
+            Box {
+                IconButton(onClick = { menuOpen = true }) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "更多")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("匯出 JSON 檔") },
+                        onClick = {
+                            menuOpen = false
+                            scope.launch {
+                                val (fileName, jsonText) = app.coordinator.exportRoomJson(room.id)
+                                saveJsonToDownloads(ctx, fileName, jsonText)
+                                    .onSuccess { path ->
+                                        Toast.makeText(ctx, "已儲存：$path", Toast.LENGTH_LONG).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(ctx, "匯出失敗：${err.message}", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                        },
+                    )
+                    DropdownMenuItem(text = { Text("重新命名") }, onClick = { menuOpen = false; onRename() })
+                    DropdownMenuItem(text = { Text("合併到其他聊天室") }, enabled = canMerge, onClick = { menuOpen = false; onMerge() })
+                    DropdownMenuItem(text = { Text("刪除聊天室") }, onClick = { menuOpen = false; onDelete() })
+                }
+            }
+        }
+
+        // Amber correction banner (shown ONLY when unverified pending batches exist)
+        if (pendingBatches.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF2B2418))
+                    .clickable { showPendingSheet = true }
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.Schedule, contentDescription = null, tint = Color(0xFFF5B963), modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "有 ${pendingBatches.size} 批（${pendingRaw.size} 則）待確認日期",
+                    fontSize = 12.5.sp,
+                    color = Color(0xFFFDE6B8),
+                    modifier = Modifier.weight(1f),
+                )
+                Text("去校正", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B963))
+                Icon(Icons.Default.ChevronRight, contentDescription = null, tint = Color(0xFFF5B963), modifier = Modifier.size(18.dp))
+            }
+        }
+
+        if (messages.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        if (pendingBatches.isNotEmpty()) {
+                            "目前尚無已確認日期的正式紀錄。\n你可在原 App 滑過日期分隔線自動歸位，或點下方手動指定日期。"
+                        } else {
+                            "此聊天室尚無訊息。"
+                        },
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (pendingBatches.isNotEmpty()) {
+                        Button(onClick = { showPendingSheet = true }) {
+                            Text("開啟待校正清單（${pendingBatches.size} 批）")
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                itemsIndexed(messages, key = { _, m -> m.id }) { idx, m ->
+                    val prevDate = messages.getOrNull(idx - 1)?.sentDate
+                    if (!m.sentDate.isNullOrBlank() && m.sentDate != prevDate) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = formatRoomDateHeader(m.sentDate),
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .padding(horizontal = 12.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+
+                    val notes = remember(m.slangNotesJson) {
+                        runCatching { json.decodeFromString<List<SlangNote>>(m.slangNotesJson) }.getOrDefault(emptyList())
+                    }
+                    val timeLabel = ArtistNormalizer.formatTimeMin(m.sentTimeMin)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.Bottom,
+                    ) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                            shape = RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomEnd = 16.dp, bottomStart = 16.dp),
+                            modifier = Modifier.weight(1f, fill = false),
+                        ) {
+                            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                if (m.replyToText.isNotBlank()) {
+                                    Text(
+                                        text = "↳ 回覆：${m.replyToText}",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    )
+                                }
+                                Text(m.translation, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                                Text(m.sourceText, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                val meta = buildList {
+                                    if (m.toneNote.isNotBlank()) add("語氣：${m.toneNote}")
+                                    add(if (m.fromCache) "快取" else m.routeTier.uppercase())
+                                }.joinToString(" · ")
+                                if (meta.isNotBlank()) {
+                                    Text(meta, fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+                                }
+                                notes.forEach { n ->
+                                    Text("• ${n.term}：${n.meaning}", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                        if (timeLabel.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = timeLabel,
+                                fontSize = 10.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(bottom = 2.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab(
+    initial: RuntimeSettings,
+    cacheCount: Int,
+    onSave: (RuntimeSettings) -> Unit,
+    onClearCache: () -> Unit,
+) {
+    var s by remember(initial) { mutableStateOf(initial) }
+    var showKey by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text("DeepSeek API 與個人化", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        OutlinedTextField(
+            value = s.apiKey,
+            onValueChange = { s = s.copy(apiKey = it) },
+            label = { Text("DEEPSEEK_API_KEY（本機加密儲存）") },
+            singleLine = true,
+            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                TextButton(onClick = { showKey = !showKey }) { Text(if (showKey) "隱藏" else "顯示", fontSize = 11.sp) }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = s.apiBaseUrl,
+            onValueChange = { s = s.copy(apiBaseUrl = it) },
+            label = { Text("API Base URL（OpenAI 相容）") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = s.targetLanguage,
+            onValueChange = { s = s.copy(targetLanguage = it) },
+            label = { Text("目標語言") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = s.userNickname,
+            onValueChange = { s = s.copy(userNickname = it) },
+            label = { Text("你的暱稱（自動原樣保留，避免誤翻）") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = s.fandomName,
+            onValueChange = { s = s.copy(fandomName = it) },
+            label = { Text("社群／粉絲名稱（選填）") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        HorizontalDivider()
+        Text("優化與路由管線", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        SwitchRow("智慧路由（短句不思考 / 複雜句開啟思考）", s.enableModelRouting) { s = s.copy(enableModelRouting = it) }
+        SwitchRow("韓文撒嬌尾音與連音標準化（省 Token）", s.enableNormalization) { s = s.copy(enableNormalization = it) }
+        SwitchRow("SQLite 本地雜湊快取（避免重複計費）", s.enableHashCache) { s = s.copy(enableHashCache = it) }
+        SwitchRow("本機保留彩色 Emoji（不上傳圖片）", s.preserveEmojis) { s = s.copy(preserveEmojis = it) }
+        SwitchRow("僅翻譯含韓文字元之氣泡", s.requireHangul) { s = s.copy(requireHangul = it) }
+
+        Text("滑動視窗上下文則數：${s.contextWindowSize}", fontSize = 13.sp)
+        Slider(
+            value = s.contextWindowSize.toFloat(),
+            onValueChange = { s = s.copy(contextWindowSize = it.roundToInt()) },
+            valueRange = 4f..24f,
+            steps = 9,
+        )
+
+        OutlinedTextField(value = s.liteModel, onValueChange = { s = s.copy(liteModel = it) }, label = { Text("Lite 模型（短句 · reasoning=none）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = s.standardModel, onValueChange = { s = s.copy(standardModel = it) }, label = { Text("Standard 模型（一般 · reasoning=none）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = s.strongModel, onValueChange = { s = s.copy(strongModel = it) }, label = { Text("Strong 模型（長文／方言／梗）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Text("Strong 層思考強度（reasoning_effort）", fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("none", "low", "high").forEach { eff ->
+                FilterChip(
+                    selected = s.strongReasoningEffort == eff,
+                    onClick = { s = s.copy(strongReasoningEffort = eff) },
+                    label = { Text(eff, fontSize = 12.sp) },
+                )
+            }
+        }
+
+        Button(onClick = { onSave(s) }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+            Text("儲存設定", fontWeight = FontWeight.Bold)
+        }
+        OutlinedButton(onClick = onClearCache, modifier = Modifier.fillMaxWidth()) {
+            Text("清除翻譯快取（目前 $cacheCount 筆）")
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun SwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(end = 12.dp))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}

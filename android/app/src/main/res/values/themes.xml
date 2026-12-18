@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.ContextLens" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#FF0E1117</item>
+        <item name="android:navigationBarColor">#FF0E1117</item>
+    </style>
+</resources>
