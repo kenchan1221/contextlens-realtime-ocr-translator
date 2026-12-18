@@ -20,22 +20,21 @@
    - 偵測到系統軟鍵盤開啟時，自動暫停翻譯並收起覆蓋，懸浮球切換為紫色 **`韓`**；點一下會用本機離線中文 ML Kit OCR 讀取輸入框文字，並帶入近期對話脈絡與詞彙庫呼叫 DeepSeek，產出**禮貌敬語**與**親切半語**兩種自然韓文回覆供一鍵複製貼上。
    - 頂部常駐通知提供 **`暫停／開啟`** 與 **`結束`** 按鈕（暫停後免重新授權螢幕投放）。
 
-## 安裝到 Samsung Galaxy S24 Ultra
+## 安裝到 Android 手機（如 Samsung Galaxy S24 Ultra）
 
-### 1. 編譯 APK（已完成或重新編譯）
+### 方式 A：直接下載預編譯 APK（最快）
+- 前往 **[GitHub Releases (Latest)](https://github.com/kenchan1221/contextlens-realtime-ocr-translator/releases/latest)** 直接下載 `ContextLens-v*-debug.apk` 到手機點開安裝（若 Samsung「自動封鎖程式 Auto Blocker」開啟，請先於 *設定 → 安全性與隱私權 → 自動封鎖程式* 暫時關閉）。
+
+### 方式 B：從原始碼自行編譯
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
 cd android
 .\gradlew.bat testDebugUnitTest assembleDebug --no-daemon
 ```
-產出位於：`android\app\build\outputs\apk\debug\app-debug.apk`
-
-### 2. 安裝到手機（二選一）
-- **USB / 無線偵錯（最快）**：
-  ```powershell
-  & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r android\app\build\outputs\apk\debug\app-debug.apk
-  ```
-- **直接傳檔安裝**：把 `app-debug.apk` 透過 Phone Link / Quick Share / USB 傳到手機「我的檔案」點開安裝（若 Samsung「自動封鎖程式 Auto Blocker」開啟，請先於 *設定 → 安全性與隱私權 → 自動封鎖程式* 暫時關閉）。
+產出位於：`android\app\build\outputs\apk\debug\app-debug.apk`，可透過 ADB 安裝：
+```powershell
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r android\app\build\outputs\apk\debug\app-debug.apk
+```
 
 ### 3. 首次使用
 1. 打開 **ContextLens** → **設定** 分頁 → 填入 `DEEPSEEK_API_KEY`（以 `EncryptedSharedPreferences` 加密儲存於本機，預設模型三層皆為 `deepseek-flash`）與你的暱稱 → **儲存設定**。

@@ -8,6 +8,14 @@
 
 ---
 
+## 直接下載 Android APK
+
+- **最新版本（免登入直接下載）**：前往 **[GitHub Releases (Latest)](https://github.com/kenchan1221/contextlens-realtime-ocr-translator/releases/latest)** 下載 `ContextLens-v*-debug.apk`（附 `SHA256SUMS.txt` 校驗碼）。
+- **最新開發版建置（CI Artifact）**：前往 **[GitHub Actions — ContextLens CI](https://github.com/kenchan1221/contextlens-realtime-ocr-translator/actions/workflows/ci.yml)** 點選最新一次綠勾建置，於頁面底部下載 `contextlens-debug-apk`。
+- **安裝提醒**：Android 10+（API 29–35）適用；於手機點開 APK 安裝時需允許「安裝未知應用程式」（Samsung 裝置若開啟「自動封鎖程式 Auto Blocker」需暫時關閉）。安裝後至 App 內 **設定** 分頁填入自己的 `DEEPSEEK_API_KEY` 即可使用。
+
+---
+
 ## 核心工程架構
 
 | 模組 | 關鍵設計與解決的痛點 |
