@@ -29,8 +29,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install pytest pydantic PyYAML requests numpy opencv-python-headless
       - name: Run Python unit tests
-        run: pytest -v tests
+        env:
+          PYTHONPATH: .
+        run: python -m pytest -v tests
       - name: Run offline Golden Dataset eval & regression checks
+        env:
+          PYTHONPATH: .
         run: python eval/run_eval.py --mode offline --out eval/reports/offline.json
       - name: Upload offline eval report
         uses: actions/upload-artifact@v4
