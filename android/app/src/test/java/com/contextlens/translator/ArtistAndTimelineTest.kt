@@ -3,6 +3,7 @@ package com.contextlens.translator
 import com.contextlens.translator.nlp.ArtistNormalizer
 import com.contextlens.translator.nlp.ExistingTimelineNode
 import com.contextlens.translator.nlp.GlossaryEngine
+import com.contextlens.translator.nlp.OcrLineCleaner
 import com.contextlens.translator.nlp.ScreenTimelineNode
 import com.contextlens.translator.nlp.TimelineOrderer
 import com.contextlens.translator.vision.KoreanOcrEngine
@@ -201,5 +202,95 @@ class ArtistAndTimelineTest {
         val promo = TimelineOrderer.planBatchPromotion(verified, batch, "2026-12-16")
         assertTrue(promo.duplicateBatchIds.isEmpty())
         assertEquals(listOf(30L, 31L, 1L, 2L), promo.orderedIds)
+    }
+
+    @Test
+    fun multiBatchSameDayPromotionOrdersMorningEveningAndLateNightByTime() {
+        // Simulate promoting 3 separate batches from the same day (12-18) in arbitrary selection order
+        val lateNight = listOf(ex(103, "밤 늦게 한 마디", 1000.0, null, false, 23 * 60 + 30))
+        val morning = listOf(ex(101, "아침 인사예요", 1000.0, null, false, 9 * 60 + 15))
+        val evening = listOf(ex(102, "저녁 먹었어요", 1000.0, null, false, 19 * 60 + 10))
+
+        // Start with lateNight promoted first
+        val p1 = TimelineOrderer.planBatchPromotion(emptyList(), lateNight, "2026-12-18")
+        assertEquals(listOf(103L), p1.orderedIds)
+
+        val v1 = listOf(ex(103, "밤 늦게 한 마디", 1000.0, "2026-12-18", true, 23 * 60 + 30))
+        val p2 = TimelineOrderer.planBatchPromotion(v1, morning, "2026-12-18")
+        assertEquals(listOf(101L, 103L), p2.orderedIds)
+
+        val v2 = listOf(
+            ex(101, "아침 인사예요", 1000.0, "2026-12-18", true, 9 * 60 + 15),
+            ex(103, "밤 늦게 한 마디", 2000.0, "2026-12-18", true, 23 * 60 + 30),
+        )
+        val p3 = TimelineOrderer.planBatchPromotion(v2, evening, "2026-12-18")
+        assertEquals(listOf(101L, 102L, 103L), p3.orderedIds)
+    }
+
+    @Test
+    fun ocrLineCleanerStripsBuiltInTranslationGarbleAndDropsPureNoise() {
+        assertEquals(
+            "저두 없어서 혼자 갑니다",
+            OcrLineCleaner.cleanBubbleLines(listOf("저두 없어서 혼자 갑니다", "#난효A' Ff-스이")),
+        )
+        assertEquals(
+            "오늘은 비 오니까 전 부쳐먹자 ~",
+            OcrLineCleaner.cleanBubbleLines(listOf("오늘은 비 오니까 전 부쳐먹자 ~ 속곳T 화겠광핀~")),
+        )
+        assertEquals(
+            "완전!!! 친구나 가족끼리 와서 떠들면서 하시는 분들 많앙 ! ! !",
+            OcrLineCleaner.cleanBubbleLines(listOf("완전!!! 친구나 가족끼리 와서 떠들면서 하시는 분들 많앙 ! ! ! 1R스홀콤m호화카A-")),
+        )
+        assertEquals("", OcrLineCleaner.cleanBubbleLines(listOf("1J1LULTI1회.")))
+        assertEquals("", OcrLineCleaner.cleanBubbleLines(listOf(". -ㅜ-ㅋ<l21\"CI3")))
+        assertEquals("", OcrLineCleaner.cleanBubbleLines(listOf("AL ㅜL uIll ㅋnlL")))
+        assertEquals("", OcrLineCleaner.cleanBubbleLines(listOf("표로습ET때하T 이")))
+    }
+
+    @Test
+    fun ocrLineCleanerPreservesCleanKoreanEnglishAndNumbers() {
+        assertEquals(
+            "Ken 안녕하세요오!!! 앞으로 좋은 추억 만들어요",
+            OcrLineCleaner.cleanBubbleLines(listOf("Ken 안녕하세요오!!! 앞으로 좋은 추억 만들어요")),
+        )
+        assertEquals(
+            "10% 진행중이야",
+            OcrLineCleaner.cleanBubbleLines(listOf("10% 진행중이야")),
+        )
+        assertEquals(
+            "3개로 나눠져있드랑",
+            OcrLineCleaner.cleanBubbleLines(listOf("3개로 나눠져있드랑")),
+        )
+        assertEquals(
+            "AAA 시상식 때 진짜 멋있었어",
+            OcrLineCleaner.cleanBubbleLines(listOf("AAA 시상식 때 진짜 멋있었어")),
+        )
+    }
+
+    @Test
+    fun fuzzyHangulAnchorStitchesPendingFramesDespiteOcrJitter() {
+        // Frame 1 created pending batch 500 with slightly noisy punctuation
+        val pending500 = listOf(
+            ex(10, "하다가 쫌 지루해서 얘 시작해쏘. ㅋㅋㅋ ㅋ", 1000.0, null, false, 23 * 60 + 50),
+            ex(11, "같이 하는 중이야", 2000.0, null, false, 23 * 60 + 51),
+        )
+        // Frame 2 (0.5s later while scrolling) has minor OCR jitter (comma instead of period, spacing diff) + 1 new message
+        val frame2 = listOf(
+            sc(0, "하다가 쫌 지루해서 얘 시작해쏘, ㅋㅋㅋㅋ", 200, 23 * 60 + 50),
+            sc(1, "같이하는 중이야", 360, 23 * 60 + 51),
+            sc(2, "뭐를 더 먼저 완성할 거 같아?", 520, 23 * 60 + 52),
+        )
+        val plan = TimelineOrderer.planStrict(
+            verified = emptyList(),
+            pendingByBatch = mapOf(500L to pending500),
+            screen = frame2,
+            dateDividers = emptyList(),
+            nextNewBatchId = 999L,
+        )
+        // Must stitch into existing batch 500 (NOT spawn new batch 999) and only insert the 1 truly new message!
+        assertEquals(500L, plan.targetPendingBatchId)
+        assertEquals(2, plan.pendingMatched.size)
+        assertEquals(1, plan.pendingInserted.size)
+        assertEquals(2, plan.pendingInserted[0].screenIndex)
     }
 }

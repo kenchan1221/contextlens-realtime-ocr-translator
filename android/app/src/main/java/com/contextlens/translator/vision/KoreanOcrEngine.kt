@@ -8,6 +8,7 @@ import android.graphics.RectF
 import com.contextlens.translator.data.BoxRect
 import com.contextlens.translator.data.BubbleAlignment
 import com.contextlens.translator.data.DetectedBubble
+import com.contextlens.translator.nlp.OcrLineCleaner
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
@@ -217,7 +218,12 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                 }
                 val chunkSize = end - cursor
                 if (chunkSize == 1) {
-                    rawOut[cursor] = runRecognizerJoined(tasks[cursor].bitmap)
+                    val rawSingle = runRecognizerJoined(tasks[cursor].bitmap)
+                    rawOut[cursor] = if (tasks[cursor].slotKind == 0 || tasks[cursor].slotKind == 2) {
+                        OcrLineCleaner.cleanJoinedText(rawSingle)
+                    } else {
+                        rawSingle
+                    }
                 } else {
                     val stripW = maxW + 32
                     val strip = Bitmap.createBitmap(stripW, stripH, Bitmap.Config.ARGB_8888)
@@ -245,13 +251,18 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                         }
                     }
                     for (k in 0 until chunkSize) {
-                        val joined = perSlot[k]
+                        val kind = tasks[cursor + k].slotKind
+                        val orderedLines = perSlot[k]
                             .sortedWith(compareBy({ it.first }, { it.second }))
-                            .joinToString(" ") { it.third }
-                        val cleaned = MULTI_SPACE_RE.replace(joined, " ").trim()
-                        // Fallback to isolated crop if a very short bubble was missed in the strip
-                        rawOut[cursor + k] = if (cleaned.isEmpty() && tasks[cursor + k].slotKind == 0) {
-                            runRecognizerJoined(tasks[cursor + k].bitmap)
+                            .map { it.third }
+                        val cleaned = if (kind == 0 || kind == 2) {
+                            OcrLineCleaner.cleanBubbleLines(orderedLines)
+                        } else {
+                            MULTI_SPACE_RE.replace(orderedLines.joinToString(" "), " ").trim()
+                        }
+                        // Fallback to isolated crop only if NO lines were detected at all (don't re-OCR dropped gibberish)
+                        rawOut[cursor + k] = if (orderedLines.isEmpty() && kind == 0) {
+                            OcrLineCleaner.cleanJoinedText(runRecognizerJoined(tasks[cursor + k].bitmap))
                         } else {
                             cleaned
                         }

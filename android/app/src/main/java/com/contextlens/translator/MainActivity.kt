@@ -60,6 +60,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -330,6 +331,10 @@ private fun ContextLensRoot(app: ContextLensApp) {
                     isRunning = overlayState.isRunning,
                     isPaused = overlayState.isPaused,
                     isKeyboardOpen = overlayState.isKeyboardOpen,
+                    isBurstCapturing = overlayState.isBurstCapturing,
+                    burstCapturedCount = overlayState.burstCapturedCount,
+                    bgTranslateDone = overlayState.bgTranslateDone,
+                    bgTranslateTotal = overlayState.bgTranslateTotal,
                     activeArtistName = overlayState.activeArtistName,
                     statusText = overlayState.statusText,
                     lastRoute = overlayState.lastRouteLabel,
@@ -340,7 +345,6 @@ private fun ContextLensRoot(app: ContextLensApp) {
                     canOverlay = canOverlay,
                     canNotify = canNotify,
                     hasApiKey = settings.apiKey.isNotBlank(),
-                    displayMode = settings.displayMode,
                     onStart = { onStartClicked() },
                     onStop = {
                         ctx.startService(
@@ -349,16 +353,18 @@ private fun ContextLensRoot(app: ContextLensApp) {
                             }
                         )
                     },
+                    onToggleBurst = {
+                        ctx.startService(
+                            Intent(ctx, TranslatorOverlayService::class.java).apply {
+                                action = TranslatorOverlayService.ACTION_TOGGLE_BURST
+                            }
+                        )
+                    },
                     onGrantOverlay = {
                         val i = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}"))
                         overlayPermLauncher.launch(i)
                     },
                     onGrantNotify = { openNotificationSettings() },
-                    onDisplayModeChange = { mode ->
-                        settings = settings.copy(displayMode = mode)
-                        app.settingsStore.updateDisplayMode(mode)
-                        notifyServiceReload()
-                    },
                 )
 
                 1 -> GlossaryTab(
@@ -409,6 +415,10 @@ private fun HomeTab(
     isRunning: Boolean,
     isPaused: Boolean,
     isKeyboardOpen: Boolean,
+    isBurstCapturing: Boolean,
+    burstCapturedCount: Int,
+    bgTranslateDone: Int,
+    bgTranslateTotal: Int,
     activeArtistName: String,
     statusText: String,
     lastRoute: String,
@@ -419,12 +429,11 @@ private fun HomeTab(
     canOverlay: Boolean,
     canNotify: Boolean,
     hasApiKey: Boolean,
-    displayMode: OverlayDisplayMode,
     onStart: () -> Unit,
     onStop: () -> Unit,
+    onToggleBurst: () -> Unit,
     onGrantOverlay: () -> Unit,
     onGrantNotify: () -> Unit,
-    onDisplayModeChange: (OverlayDisplayMode) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -441,12 +450,16 @@ private fun HomeTab(
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = when {
+                        isRunning && isBurstCapturing -> "● 純掃描記錄中（已收錄 $burstCapturedCount 則，不打 API）"
+                        isRunning && bgTranslateTotal > 0 -> "⚡ 背景批次翻譯中（$bgTranslateDone / $bgTranslateTotal）"
                         isRunning && isPaused -> "⏸ 已暫停（可於頂部通知點「開啟」）"
                         isRunning && isKeyboardOpen -> "⌨ 鍵盤開啟中（點懸浮球「韓」翻回覆）"
                         isRunning -> "● 自動翻譯執行中"
                         else -> "○ 尚未啟動"
                     },
                     color = when {
+                        isRunning && isBurstCapturing -> Color(0xFF10B981)
+                        isRunning && bgTranslateTotal > 0 -> Color(0xFF60A5FA)
                         isRunning && isPaused -> Color(0xFFF5B963)
                         isRunning && isKeyboardOpen -> Color(0xFFA78BFA)
                         isRunning -> Color(0xFF5CE1A0)
@@ -480,6 +493,11 @@ private fun HomeTab(
                     Icon(if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow, null)
                     Spacer(Modifier.width(8.dp))
                     Text(if (isRunning) "停止翻譯服務" else "啟動自動翻譯", fontWeight = FontWeight.Bold)
+                }
+                if (isRunning && !isPaused) {
+                    OutlinedButton(onClick = onToggleBurst, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (isBurstCapturing) "完成純掃描並開始背景批次翻譯" else "開啟「極速純掃描模式」（只記錄不即時翻譯）")
+                    }
                 }
                 if (!canOverlay) {
                     OutlinedButton(onClick = onGrantOverlay, modifier = Modifier.fillMaxWidth()) {
@@ -520,40 +538,16 @@ private fun HomeTab(
         }
 
         Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("顯示模式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OverlayDisplayMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = displayMode == mode,
-                            onClick = { onDisplayModeChange(mode) },
-                            label = { Text(mode.label, fontSize = 12.sp) },
-                        )
-                    }
-                }
-            }
-        }
-
-        Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("懸浮球與鍵盤回覆手勢", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                Text("• 自動翻譯：畫面停止滑動後自動偵測並覆蓋翻譯（滑動時自動收起，無需手動觸發）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("• 開啟鍵盤時：自動暫停翻譯並收起覆蓋，懸浮球變為紫色「韓」；點一下即可讀取輸入框文字並依近期上下文翻成自然韓文（禮貌敬語／親切半語，一鍵複製貼上）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("• 未開鍵盤點「譯」：隱藏／恢復覆蓋；長按偷看全部原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("• 雙擊懸浮球或氣泡：展開譯文與語氣、梗註解卡片（內含「回覆翻韓」備用入口）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("• 點擊／長按單則氣泡：偷看該句韓文原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("• 頂部通知欄：提供「暫停／開啟」與「結束」按鈕，暫停後免重複授權投放", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 點一下懸浮球：展開浮動功能表（暫停／開啟翻譯、極速純掃描、韓文回覆助手、結束服務）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 開啟鍵盤時：自動暫停翻譯並收起覆蓋，懸浮球變紫色「韓」；點一下直接依上下文翻成親切自然韓文並自動複製，點鍵盤剪貼簿即可貼上", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 極速純掃描中：懸浮球變綠色計數，正常速度滑動不打 API，撞到上次紀錄時震動提示「✓」，再點一下立即背景大包裝翻譯", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 長按懸浮球／點擊氣泡：暫時偷看韓文原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -1125,6 +1119,34 @@ private fun ArtistRoomDetail(
 
     if (showPendingSheet && pendingBatches.isNotEmpty()) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var selectedBatchIds by remember(room.id) { mutableStateOf(emptySet<Long>()) }
+        val activeIds = remember(pendingBatches) { pendingBatches.map { it.batchId }.toSet() }
+        val validSelected = selectedBatchIds.intersect(activeIds)
+
+        fun assignMultiple(ids: List<Long>, dateStr: String) {
+            if (ids.isEmpty()) return
+            scope.launch {
+                val moved = app.coordinator.assignPendingBatchesDate(room.id, ids, dateStr)
+                selectedBatchIds = emptySet()
+                Toast.makeText(ctx, "已將 ${ids.size} 批（$moved 則）歸入 ${dateStr.replace('-', '/')}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        fun pickDateFor(ids: List<Long>) {
+            val init = java.time.LocalDate.now().minusDays(1)
+            val dlg = android.app.DatePickerDialog(
+                ctx,
+                { _, y, m, d ->
+                    assignMultiple(ids, java.time.LocalDate.of(y, m + 1, d).toString())
+                },
+                init.year,
+                init.monthValue - 1,
+                init.dayOfMonth,
+            )
+            dlg.datePicker.maxDate = System.currentTimeMillis()
+            dlg.show()
+        }
+
         ModalBottomSheet(
             onDismissRequest = { showPendingSheet = false },
             sheetState = sheetState,
@@ -1136,24 +1158,66 @@ private fun ArtistRoomDetail(
                     .padding(horizontal = 16.dp)
                     .padding(bottom = 24.dp),
             ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "待確認日期（${pendingBatches.size} 批 · ${pendingRaw.size} 則）",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (pendingBatches.size >= 2) {
+                        val allSel = validSelected.size == pendingBatches.size
+                        TextButton(onClick = {
+                            selectedBatchIds = if (allSel) emptySet() else activeIds
+                        }) {
+                            Text(if (allSel) "取消全選" else "全選", fontSize = 12.sp)
+                        }
+                    }
+                }
                 Text(
-                    "待確認日期（${pendingBatches.size} 批 · ${pendingRaw.size} 則）",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
-                )
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    "在原 App 滑過該日日期線會自動歸位；或直接點下方指定日期：",
+                    "在原 App 滑過日期線會自動歸位；或直接勾選多批一鍵指定日期：",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(12.dp))
+                if (validSelected.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    val barPad = PaddingValues(horizontal = 11.dp, vertical = 0.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF2B2418))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("已選 ${validSelected.size} 批", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFF5B963))
+                        Spacer(Modifier.weight(1f))
+                        OutlinedButton(
+                            onClick = { assignMultiple(validSelected.toList(), java.time.LocalDate.now().toString()) },
+                            contentPadding = barPad,
+                            modifier = Modifier.height(32.dp),
+                        ) { Text("今天", fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = { assignMultiple(validSelected.toList(), java.time.LocalDate.now().minusDays(1).toString()) },
+                            contentPadding = barPad,
+                            modifier = Modifier.height(32.dp),
+                        ) { Text("昨天", fontSize = 11.sp) }
+                        Button(
+                            onClick = { pickDateFor(validSelected.toList()) },
+                            contentPadding = barPad,
+                            modifier = Modifier.height(32.dp),
+                        ) { Text("選日期", fontSize = 11.sp) }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().height((minOf(pendingBatches.size, 3) * 210).coerceAtLeast(220).dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     itemsIndexed(pendingBatches, key = { _, b -> b.batchId }) { idx, batch ->
                         var expanded by remember(batch.batchId) { mutableStateOf(false) }
+                        val checked = batch.batchId in validSelected
                         val firstTime = ArtistNormalizer.formatTimeMin(batch.messages.firstNotNullOfOrNull { it.sentTimeMin })
                         val lastTime = ArtistNormalizer.formatTimeMin(batch.messages.lastOrNull { it.sentTimeMin != null }?.sentTimeMin)
                         val spanLabel = when {
@@ -1162,27 +1226,8 @@ private fun ArtistRoomDetail(
                             else -> "未讀到時間"
                         }
 
-                        fun assignDate(dateStr: String) {
-                            scope.launch {
-                                val moved = app.coordinator.assignPendingBatchDate(room.id, batch.batchId, dateStr)
-                                Toast.makeText(ctx, "已歸入 ${dateStr.replace('-', '/')}（$moved 則）", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-
-                        fun pickDate() {
-                            val init = java.time.LocalDate.now().minusDays(1)
-                            val dlg = android.app.DatePickerDialog(
-                                ctx,
-                                { _, y, m, d ->
-                                    assignDate(java.time.LocalDate.of(y, m + 1, d).toString())
-                                },
-                                init.year,
-                                init.monthValue - 1,
-                                init.dayOfMonth,
-                            )
-                            dlg.datePicker.maxDate = System.currentTimeMillis()
-                            dlg.show()
-                        }
+                        fun assignDate(dateStr: String) = assignMultiple(listOf(batch.batchId), dateStr)
+                        fun pickDate() = pickDateFor(listOf(batch.batchId))
 
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -1191,6 +1236,15 @@ private fun ArtistRoomDetail(
                         ) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    if (pendingBatches.size >= 2) {
+                                        Checkbox(
+                                            checked = checked,
+                                            onCheckedChange = { isChk ->
+                                                selectedBatchIds = if (isChk) selectedBatchIds + batch.batchId else selectedBatchIds - batch.batchId
+                                            },
+                                            modifier = Modifier.size(28.dp).padding(end = 4.dp),
+                                        )
+                                    }
                                     Text(
                                         "批次 ${idx + 1} · $spanLabel · 共 ${batch.messages.size} 則",
                                         fontWeight = FontWeight.SemiBold,
@@ -1215,7 +1269,12 @@ private fun ArtistRoomDetail(
                                         verticalAlignment = Alignment.Bottom,
                                     ) {
                                         Column(Modifier.weight(1f)) {
-                                            Text(m.translation, fontSize = 13.sp, maxLines = if (expanded) 10 else 2, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                m.translation.ifBlank { "（待背景翻譯…）" },
+                                                fontSize = 13.sp,
+                                                maxLines = if (expanded) 10 else 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                             Text(m.sourceText, fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                         }
                                         val tl = ArtistNormalizer.formatTimeMin(m.sentTimeMin)
@@ -1431,7 +1490,12 @@ private fun ArtistRoomDetail(
                                             .padding(horizontal = 8.dp, vertical = 4.dp),
                                     )
                                 }
-                                Text(m.translation, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+                                Text(
+                                    m.translation.ifBlank { "（背景批次翻譯中…）" },
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (m.translation.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                )
                                 Text(m.sourceText, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 val meta = buildList {
                                     if (m.toneNote.isNotBlank()) add("語氣：${m.toneNote}")

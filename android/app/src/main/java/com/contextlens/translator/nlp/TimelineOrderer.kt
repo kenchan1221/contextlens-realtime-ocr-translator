@@ -515,6 +515,8 @@ object TimelineOrderer {
     ): List<Pair<Int, Int>> {
         if (existing.isEmpty() || screen.isEmpty()) return emptyList()
         val byHash = hashMapOf<String, MutableList<Int>>()
+        val existingCores = Array(existing.size) { hangulCore(existing[it].normalizedText) }
+        val existingBigrams = Array(existing.size) { bigrams(existingCores[it]) }
         for (ei in existing.indices) {
             byHash.getOrPut(existing[ei].sourceHash) { mutableListOf() }.add(ei)
         }
@@ -523,27 +525,67 @@ object TimelineOrderer {
         val cands = mutableListOf<Cand>()
         for (si in screen.indices) {
             val s = screen[si]
-            val matches = byHash[s.sourceHash] ?: continue
+            val exactMatches = byHash[s.sourceHash]
             val isShort = s.normalizedText.length < 6 && s.replyToText.isEmpty()
-            for (ei in matches) {
-                val e = existing[ei]
-                val eDate = e.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-                if (sConfirmed[si] && e.dateConfirmed && sDate[si] != null && eDate != null && sDate[si] != eDate) {
-                    continue
+
+            if (exactMatches != null) {
+                for (ei in exactMatches) {
+                    val e = existing[ei]
+                    val eDate = e.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                    if (sConfirmed[si] && e.dateConfirmed && sDate[si] != null && eDate != null && sDate[si] != eDate) {
+                        continue
+                    }
+                    val st = s.sentTimeMin
+                    val et = e.sentTimeMin
+                    if (isShort && st != null && et != null && st != et) continue
+                    var score = if (isShort) 1.5 else 3.0
+                    if (st != null && et != null) {
+                        if (st == et) score += 3.5
+                        else if (abs(st - et) <= 1) score += 0.5
+                        else score -= 1.0
+                    }
+                    if (sDate[si] != null && eDate != null && sDate[si] == eDate) score += 1.5
+                    if (s.replyToText.isNotEmpty() && s.replyToText == e.replyToText) score += 2.0
+                    score += 0.001 * ei / max(1, existing.size)
+                    if (score > 0.0) cands.add(Cand(si, ei, score))
                 }
-                val st = s.sentTimeMin
-                val et = e.sentTimeMin
-                if (isShort && st != null && et != null && st != et) continue
-                var score = if (isShort) 1.5 else 3.0
-                if (st != null && et != null) {
-                    if (st == et) score += 3.5
-                    else if (abs(st - et) <= 1) score += 0.5
-                    else score -= 1.0
+            } else {
+                // Tier 2: Fuzzy Hangul-core match to tolerate 1–2 char OCR jitter (`.` vs `,`, `..` vs `...`, spacing, or noise tail)
+                val sCore = hangulCore(s.normalizedText)
+                if (sCore.length >= 5) {
+                    val sBi = bigrams(sCore)
+                    for (ei in existing.indices) {
+                        val eCore = existingCores[ei]
+                        if (eCore.length < 5) continue
+                        val sim = fuzzyCoreSimilarity(sCore, sBi, eCore, existingBigrams[ei])
+                        if (sim < 0.72) continue
+                        val e = existing[ei]
+                        val eDate = e.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                        if (sConfirmed[si] && e.dateConfirmed && sDate[si] != null && eDate != null && sDate[si] != eDate) {
+                            continue
+                        }
+                        val st = s.sentTimeMin
+                        val et = e.sentTimeMin
+                        var score = 2.6 * sim
+                        if (st != null && et != null) {
+                            if (st == et) score += 3.5
+                            else if (abs(st - et) <= 1) score += 0.5
+                            else score -= 1.0
+                        }
+                        if (sDate[si] != null && eDate != null && sDate[si] == eDate) score += 1.5
+                        if (s.replyToText.isNotEmpty() && e.replyToText.isNotEmpty()) {
+                            val rSim = fuzzyCoreSimilarity(
+                                hangulCore(s.replyToText),
+                                bigrams(hangulCore(s.replyToText)),
+                                hangulCore(e.replyToText),
+                                bigrams(hangulCore(e.replyToText)),
+                            )
+                            if (rSim >= 0.72) score += 1.8 * rSim
+                        }
+                        score += 0.001 * ei / max(1, existing.size)
+                        if (score > 0.0) cands.add(Cand(si, ei, score))
+                    }
                 }
-                if (sDate[si] != null && eDate != null && sDate[si] == eDate) score += 1.5
-                if (s.replyToText.isNotEmpty() && s.replyToText == e.replyToText) score += 2.0
-                score += 0.001 * ei / max(1, existing.size)
-                if (score > 0.0) cands.add(Cand(si, ei, score))
             }
         }
         if (cands.isEmpty()) return emptyList()
@@ -592,5 +634,72 @@ object TimelineOrderer {
             if (isShort && !timeMatches) return emptyList()
         }
         return chain
+    }
+
+    /** Extracts a punctuation/space/noise-free Korean+digit core for fuzzy OCR anchor matching. */
+    internal fun hangulCore(text: String): String {
+        if (text.isEmpty()) return ""
+        val sb = StringBuilder(text.length)
+        var lastCh = '\u0000'
+        var run = 0
+        for (ch in text) {
+            val keep = ch in '\uAC00'..'\uD7A3' || ch in '\u3131'..'\u3163' || ch in '0'..'9'
+            if (!keep) continue
+            // Collapse long laughter/crying runs (`ㅋㅋㅋㅋㅋㅋㅋ` -> `ㅋㅋㅋ`) so length jitter doesn't break matching
+            if (ch == lastCh && (ch == 'ㅋ' || ch == 'ㅎ' || ch == 'ㅠ' || ch == 'ㅜ')) {
+                run++
+                if (run > 3) continue
+            } else {
+                lastCh = ch
+                run = 1
+            }
+            sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    private fun bigrams(s: String): Map<String, Int> {
+        if (s.length < 2) return emptyMap()
+        val m = hashMapOf<String, Int>()
+        for (i in 0 until s.length - 1) {
+            val bg = s.substring(i, i + 2)
+            m[bg] = (m[bg] ?: 0) + 1
+        }
+        return m
+    }
+
+    private fun fuzzyCoreSimilarity(
+        a: String,
+        aBi: Map<String, Int>,
+        b: String,
+        bBi: Map<String, Int>,
+    ): Double {
+        if (a == b) return 1.0
+        val minLen = min(a.length, b.length)
+        val maxLen = max(a.length, b.length)
+        if (minLen < 5 || maxLen > minLen * 1.75) return 0.0
+        if (aBi.isEmpty() || bBi.isEmpty()) return 0.0
+
+        var common = 0
+        var totalA = 0
+        for ((k, va) in aBi) {
+            totalA += va
+            val vb = bBi[k]
+            if (vb != null) common += min(va, vb)
+        }
+        var totalB = 0
+        for (vb in bBi.values) totalB += vb
+        val dice = (2.0 * common) / (totalA + totalB)
+        if (dice >= 0.72) return dice
+
+        // Containment check for residual OCR tail noise (e.g. one frame had 2–3 extra chars at the end)
+        val minTotal = min(totalA, totalB)
+        if (minLen >= 6 && minTotal > 0) {
+            val containment = common.toDouble() / minTotal
+            if (containment >= 0.85 && maxLen <= minLen * 1.65) {
+                return containment * 0.9
+            }
+        }
+        return 0.0
     }
 }

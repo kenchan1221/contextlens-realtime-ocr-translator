@@ -310,13 +310,14 @@ class DeepSeekClient(
             appendLine(glossary.entityNicknames.entries.joinToString("；") { "${it.key}=${it.value}" })
         }
         appendLine("規則：")
-        appendLine("1. 仔細參考 `context`（對方近期訊息）決定稱呼、指代、省略主詞與語氣，確保回覆接得上話。")
-        appendLine("2. 若 `draft` 來自螢幕 OCR 且有輕微錯字或漏字，依語境自然修正後再翻譯。")
+        appendLine("1. 仔細參考 `context`（對方近期訊息）決定稱呼、指代、省略主詞與語氣，確保回覆自然接得上話。")
+        appendLine("2. 若 `draft` 來自螢幕 OCR 且有輕微錯字、漏字或專有名詞缺字母，依語境自然修正後再翻譯。")
         appendLine("3. 若 `glossary` 有對應韓文詞彙／縮寫，請優先使用道地韓文原詞。")
-        appendLine("4. 提供 2 個可直接傳送的精煉韓文版本：`禮貌敬語`（自然親切的 해요체，適合多數對話，勿死板）與 `親切半語`（자연스러운 반말，適合親近輕鬆語氣）。")
-        appendLine("5. 保留使用者原意與適當情緒（如 ㅋ/!），`note` 用 6～18 字標準繁體中文書面語簡述語氣差異或細微含意。")
-        appendLine("6. 僅輸出一個合法 JSON 物件（無 Markdown 圍欄）。")
-        appendLine("""EXAMPLE JSON: {"suggestions":[{"label":"禮貌敬語","korean":"저도 그거 진짜 좋아해요!","note":"自然熱情的敬語回覆"},{"label":"親切半語","korean":"나도 그거 완전 좋아해!","note":"輕鬆親近的口語回覆"}]}""")
+        appendLine("4. 只輸出 **1 個**最適合直接傳送的親切自然韓文版本（`label` 填 `親切自然`）：以韓國即時聊天室常見的活潑親切口語呈現，善用自然語尾（如 `~네`、`~거야?`、`~지?`、`~어/아` 或依情境用親切 `~요`）與適度情緒標點（如 `!!!`、`~`、`ㅋㅋ`），避免生硬書面翻譯腔，讓不懂韓文的使用者一鍵複製即可安心發送。")
+        appendLine("5. 風格參考：像「오늘 같이 하트 했네!!! 미리 약속한 거야?」這類帶反應與溫度、像朋友聊天般自然生動的語氣。")
+        appendLine("6. `note` 用 6～16 字標準繁體中文書面語簡述這句的語氣與大意。")
+        appendLine("7. 僅輸出一個合法 JSON 物件（無 Markdown 圍欄）。")
+        appendLine("""EXAMPLE JSON: {"suggestions":[{"label":"親切自然","korean":"오늘 같이 하트 했네!!! 미리 약속한 거야?","note":"活潑親切地驚喜提問"}]}""")
     }
 
     internal fun buildReplyPayload(

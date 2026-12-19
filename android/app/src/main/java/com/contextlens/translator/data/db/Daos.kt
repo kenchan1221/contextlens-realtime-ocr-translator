@@ -50,7 +50,7 @@ interface SessionDao {
             (SELECT COUNT(*) FROM messages m WHERE m.sessionId = s.id AND m.pendingBatchId IS NULL) AS messageCount,
             (SELECT COUNT(*) FROM messages m WHERE m.sessionId = s.id AND m.pendingBatchId IS NOT NULL) AS pendingCount,
             (SELECT COUNT(DISTINCT m.pendingBatchId) FROM messages m WHERE m.sessionId = s.id AND m.pendingBatchId IS NOT NULL) AS pendingBatchCount,
-            (SELECT m.translation FROM messages m WHERE m.sessionId = s.id AND m.pendingBatchId IS NULL ORDER BY m.orderRank DESC, m.id DESC LIMIT 1) AS lastTranslation,
+            (SELECT m.translation FROM messages m WHERE m.sessionId = s.id AND m.pendingBatchId IS NULL AND m.translation != '' ORDER BY m.orderRank DESC, m.id DESC LIMIT 1) AS lastTranslation,
             (SELECT m.sentTimeMin FROM messages m WHERE m.sessionId = s.id AND m.pendingBatchId IS NULL ORDER BY m.orderRank DESC, m.id DESC LIMIT 1) AS lastSentTimeMin,
             (SELECT m.sentDate FROM messages m WHERE m.sessionId = s.id AND m.pendingBatchId IS NULL ORDER BY m.orderRank DESC, m.id DESC LIMIT 1) AS lastSentDate,
             (SELECT m.createdAtMs FROM messages m WHERE m.sessionId = s.id ORDER BY m.createdAtMs DESC, m.id DESC LIMIT 1) AS lastCreatedAtMs
@@ -143,6 +143,28 @@ interface MessageDao {
 
     @Query("SELECT COALESCE(MAX(pendingBatchId), 0) FROM messages")
     suspend fun maxPendingBatchId(): Long
+
+    @Query(
+        "SELECT * FROM messages WHERE sessionId = :sessionId AND translation = '' " +
+            "ORDER BY CASE WHEN pendingBatchId IS NULL THEN 0 ELSE 1 END, pendingBatchId ASC, orderRank ASC, id ASC"
+    )
+    suspend fun untranslatedBySessionAsc(sessionId: Long): List<MessageEntity>
+
+    @Query(
+        "UPDATE messages SET translation = :translation, toneNote = :toneNote, " +
+            "slangNotesJson = :slangNotesJson, routeTier = :routeTier, modelUsed = :modelUsed, " +
+            "latencyMs = :latencyMs, fromCache = :fromCache WHERE id = :id"
+    )
+    suspend fun updateTranslation(
+        id: Long,
+        translation: String,
+        toneNote: String,
+        slangNotesJson: String,
+        routeTier: String,
+        modelUsed: String,
+        latencyMs: Long,
+        fromCache: Boolean,
+    )
 
     @Query("UPDATE messages SET orderRank = :orderRank WHERE id = :id")
     suspend fun updateRank(id: Long, orderRank: Double)

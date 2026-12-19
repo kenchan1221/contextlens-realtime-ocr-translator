@@ -40,6 +40,21 @@ import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+data class BurstIngestOutcome(
+    val sessionId: Long,
+    val artistName: String,
+    val newlyAddedCount: Int,
+    val pendingAddedCount: Int,
+    val autoHealedCount: Int,
+    val hitExistingVerifiedAnchor: Boolean,
+)
+
+data class BgTranslateOutcome(
+    val translatedCount: Int,
+    val cacheHits: Int,
+    val apiCalls: Int,
+)
+
 data class BatchOutcome(
     val byBubbleId: Map<String, TranslationResult>,
     val cacheKeyByBubbleId: Map<String, String>,
@@ -177,13 +192,268 @@ class TranslationCoordinator(
 
     /** Manually confirms the date ("YYYY-MM-DD") of a pending batch and inserts it into the official timeline. */
     suspend fun assignPendingBatchDate(sessionId: Long, batchId: Long, targetDate: String): Int =
+        assignPendingBatchesDate(sessionId, listOf(batchId), targetDate)
+
+    /** Batch-confirms multiple pending batches to the same date in one tap, ordered by HH:mm & internal rank. */
+    suspend fun assignPendingBatchesDate(sessionId: Long, batchIds: List<Long>, targetDate: String): Int =
         persistMutex.withLock {
-            val count = promoteBatchLocked(sessionId, batchId, targetDate)
-            if (count > 0) {
+            var total = 0
+            for (bid in batchIds.distinct()) {
+                total += promoteBatchLocked(sessionId, bid, targetDate)
+            }
+            if (total > 0) {
                 db.sessionDao().touchTime(sessionId, System.currentTimeMillis())
             }
-            count
+            total
         }
+
+    suspend fun snapshotVerifiedIds(sessionId: Long): Set<Long> =
+        db.messageDao().allVerifiedAsc(sessionId).map { it.id }.toHashSet()
+
+    /**
+     * Burst-capture ingest: records OCR'd bubbles straight into Room SQLite in chronological order
+     * WITHOUT calling the LLM API (zero network wait). Cache hits populate their translation at 0ms;
+     * uncached items store `translation = ""` for later async big-batch translation.
+     */
+    suspend fun ingestBurstScreen(
+        bubbles: List<DetectedBubble>,
+        settings: RuntimeSettings,
+        rawArtistTitle: String = "",
+        dateDividers: List<Pair<Int, String>> = emptyList(),
+        baselineVerifiedIds: Set<Long> = emptySet(),
+    ): BurstIngestOutcome {
+        if (bubbles.isEmpty()) {
+            return BurstIngestOutcome(-1L, "", 0, 0, 0, false)
+        }
+        val pack = glossaryEngine.currentPack()
+        val normalizer = glossaryEngine.normalizer()
+        val profileFp = glossaryEngine.fingerprint(settings)
+        val (sessionId, artistName) = resolveArtistSession(rawArtistTitle, pack.id)
+        val now = System.currentTimeMillis()
+
+        val results = linkedMapOf<String, TranslationResult>()
+        val normalizedMap = mutableMapOf<String, String>()
+        val normalizedReplyMap = mutableMapOf<String, String>()
+        var prevSource = ""
+
+        for (b in bubbles) {
+            val normRes = normalizer.normalize(b.ocrText, enabled = settings.enableNormalization)
+            val normReply = if (b.replyToText.isNotBlank()) {
+                normalizer.normalize(b.replyToText, enabled = settings.enableNormalization).normalized
+            } else {
+                ""
+            }
+            normalizedMap[b.id] = normRes.normalized.ifBlank { b.ocrText }
+            normalizedReplyMap[b.id] = normReply
+            val keyHash = buildCacheKey(profileFp, normRes.normalized, normReply, prevSource)
+            prevSource = normRes.normalized
+
+            val cached = if (settings.enableHashCache) db.cacheDao().get(keyHash) else null
+            if (cached != null) {
+                db.cacheDao().recordHit(keyHash, now)
+                results[b.id] = TranslationResult(
+                    id = b.id,
+                    source = b.ocrText,
+                    translation = cached.translation,
+                    toneNote = cached.toneNote,
+                    slangNotes = decodeNotes(cached.slangNotesJson),
+                    replyToText = b.replyToText.ifBlank { cached.replyToText },
+                    routeTier = RouteTier.entries.firstOrNull { it.wireName == cached.routeTier } ?: RouteTier.STANDARD,
+                    modelUsed = cached.modelUsed,
+                    latencyMs = 0L,
+                    fromCache = true,
+                )
+            } else {
+                // Placeholder with blank translation; will be filled by async big-batch translator
+                results[b.id] = TranslationResult(
+                    id = b.id,
+                    source = b.ocrText,
+                    translation = "",
+                    replyToText = b.replyToText,
+                )
+            }
+        }
+
+        val stats = persistScreenTimeline(
+            sessionId = sessionId,
+            bubbles = bubbles,
+            results = results,
+            normalizedMap = normalizedMap,
+            normalizedReplyMap = normalizedReplyMap,
+            dateDividers = dateDividers,
+            saveNow = now,
+            glossaryId = pack.id,
+            allowBlankTranslation = true,
+            baselineVerifiedIds = baselineVerifiedIds,
+        )
+        return BurstIngestOutcome(
+            sessionId = sessionId,
+            artistName = artistName,
+            newlyAddedCount = stats.verifiedInserted + stats.pendingInserted,
+            pendingAddedCount = stats.pendingInserted,
+            autoHealedCount = stats.healed,
+            hitExistingVerifiedAnchor = stats.hitBaselineAnchor,
+        )
+    }
+
+    /**
+     * Async big-batch background translator (Producer-Consumer consumer side):
+     * Translates all `translation = ""` rows for `sessionIds` in chunks of 18 messages per API call,
+     * saving 60%+ repeated context tokens while populating both Room history and SQLite hash cache.
+     */
+    suspend fun translateUntranslatedForSessions(
+        sessionIds: Collection<Long>,
+        settings: RuntimeSettings,
+        chunkSize: Int = 18,
+        onProgress: (suspend (done: Int, total: Int, artistName: String) -> Unit)? = null,
+    ): BgTranslateOutcome {
+        if (sessionIds.isEmpty() || settings.apiKey.isBlank()) {
+            return BgTranslateOutcome(0, 0, 0)
+        }
+        val pack = glossaryEngine.currentPack()
+        val normalizer = glossaryEngine.normalizer()
+        val profileFp = glossaryEngine.fingerprint(settings)
+
+        val workBySession = linkedMapOf<Long, Pair<String, List<MessageEntity>>>()
+        var grandTotal = 0
+        for (sid in sessionIds.distinct()) {
+            val rows = db.messageDao().untranslatedBySessionAsc(sid)
+            if (rows.isEmpty()) continue
+            val name = db.sessionDao().findById(sid)?.effectiveName.orEmpty().ifBlank { "對話" }
+            workBySession[sid] = name to rows
+            grandTotal += rows.size
+        }
+        if (grandTotal == 0) return BgTranslateOutcome(0, 0, 0)
+
+        var done = 0
+        var totalCacheHits = 0
+        var totalApiCalls = 0
+
+        for ((sid, pair) in workBySession) {
+            val (artistName, rows) = pair
+            val allOrdered = db.messageDao().allOrderedAsc(sid)
+            val posById = allOrdered.withIndex().associate { it.value.id to it.index }
+            onProgress?.invoke(done, grandTotal, artistName)
+
+            val chunks = rows.chunked(chunkSize.coerceIn(5, 25))
+            for (chunk in chunks) {
+                val now = System.currentTimeMillis()
+                val pendingReq = mutableListOf<Triple<MessageEntity, String, TranslationRequestItem>>()
+                var prevSource = ""
+
+                for (m in chunk) {
+                    val norm = m.normalizedText.ifBlank { m.sourceText }
+                    val cleanReply = m.replyToText.substringBefore("（").trim()
+                    val normReply = if (cleanReply.isNotBlank()) {
+                        normalizer.normalize(cleanReply, enabled = settings.enableNormalization).normalized
+                    } else {
+                        ""
+                    }
+                    val keyHash = buildCacheKey(profileFp, norm, normReply, prevSource)
+                    prevSource = norm
+
+                    val cached = if (settings.enableHashCache) db.cacheDao().get(keyHash) else null
+                    if (cached != null) {
+                        db.cacheDao().recordHit(keyHash, now)
+                        db.messageDao().updateTranslation(
+                            id = m.id,
+                            translation = cached.translation,
+                            toneNote = cached.toneNote,
+                            slangNotesJson = cached.slangNotesJson,
+                            routeTier = cached.routeTier,
+                            modelUsed = cached.modelUsed,
+                            latencyMs = 0L,
+                            fromCache = true,
+                        )
+                        totalCacheHits++
+                        done++
+                        continue
+                    }
+
+                    val matched = glossaryEngine.matchTerms(m.sourceText, norm, cleanReply, normReply)
+                    pendingReq.add(
+                        Triple(
+                            m,
+                            keyHash,
+                            TranslationRequestItem(
+                                id = "m_${m.id}",
+                                originalText = m.sourceText,
+                                normalizedText = norm,
+                                replyToText = normReply,
+                                toneCues = emptySet(),
+                                matchedTerms = matched,
+                            ),
+                        )
+                    )
+                }
+
+                if (pendingReq.isEmpty()) {
+                    onProgress?.invoke(done, grandTotal, artistName)
+                    continue
+                }
+
+                // Use up to 12 chronologically preceding messages in this room as context
+                val firstPos = posById[pendingReq.first().first.id] ?: 0
+                val ctxStart = maxOf(0, firstPos - 12)
+                val contextTurns = allOrdered.subList(ctxStart, firstPos).map {
+                    ContextTurn(it.normalizedText.ifBlank { it.sourceText }, it.replyToText.substringBefore("（").trim())
+                }
+
+                val reqItems = pendingReq.map { it.third }
+                val route = ModelRouter.route(reqItems, settings)
+                val apiRes = llmClient.translateBatch(
+                    items = reqItems,
+                    contextWindow = contextTurns,
+                    glossary = pack,
+                    settings = settings,
+                    route = route,
+                    onPartial = null,
+                )
+                totalApiCalls++
+                val byId = apiRes.associateBy { it.id }
+                val saveNow = System.currentTimeMillis()
+
+                for ((m, keyHash, req) in pendingReq) {
+                    val tr = byId[req.id] ?: continue
+                    val notesJson = json.encodeToString(tr.slangNotes)
+                    db.messageDao().updateTranslation(
+                        id = m.id,
+                        translation = tr.translation,
+                        toneNote = tr.toneNote,
+                        slangNotesJson = notesJson,
+                        routeTier = route.tier.wireName,
+                        modelUsed = route.model,
+                        latencyMs = tr.latencyMs,
+                        fromCache = false,
+                    )
+                    if (settings.enableHashCache) {
+                        db.cacheDao().upsert(
+                            TranslationCacheEntity(
+                                keyHash = keyHash,
+                                profileFingerprint = profileFp,
+                                sourceText = req.originalText,
+                                replyToText = req.replyToText,
+                                translation = tr.translation,
+                                toneNote = tr.toneNote,
+                                slangNotesJson = notesJson,
+                                routeTier = route.tier.wireName,
+                                modelUsed = route.model,
+                                hitCount = 0,
+                                createdAtMs = saveNow,
+                                lastUsedMs = saveNow,
+                            )
+                        )
+                    }
+                    done++
+                }
+                if (settings.enableHashCache) {
+                    db.cacheDao().trimTo(MAX_CACHE_ENTRIES)
+                }
+                onProgress?.invoke(done, grandTotal, artistName)
+            }
+        }
+        return BgTranslateOutcome(done, totalCacheHits, totalApiCalls)
+    }
 
     suspend fun discardPendingBatch(sessionId: Long, batchId: Long) = persistMutex.withLock {
         db.messageDao().deletePendingBatch(sessionId, batchId)
@@ -541,12 +811,12 @@ class TranslationCoordinator(
         }
 
         if (pending.isEmpty()) {
-            val (pendingAdded, healed) = persistScreenTimeline(
+            val stats = persistScreenTimeline(
                 sessionId, bubbles, results, normalizedMap, normalizedReplyMap, dateDividers, now, pack.id
             )
             return BatchOutcome(
                 results, cacheKeys, cacheHits, false, null, 0L, charsSaved,
-                sessionId, artistName, pendingAdded, healed,
+                sessionId, artistName, stats.pendingInserted, stats.healed,
             )
         }
 
@@ -623,7 +893,7 @@ class TranslationCoordinator(
             db.cacheDao().trimTo(MAX_CACHE_ENTRIES)
         }
 
-        val (pendingAdded, healed) = persistScreenTimeline(
+        val stats = persistScreenTimeline(
             sessionId, bubbles, results, normalizedMap, normalizedReplyMap, dateDividers, saveNow, pack.id
         )
 
@@ -637,12 +907,18 @@ class TranslationCoordinator(
             charsSaved = charsSaved,
             sessionId = sessionId,
             artistName = artistName,
-            pendingAddedCount = pendingAdded,
-            autoHealedCount = healed,
+            pendingAddedCount = stats.pendingInserted,
+            autoHealedCount = stats.healed,
         )
     }
 
-    /** Returns `(pendingAddedCount, autoHealedCount)`. */
+    private data class PersistStats(
+        val verifiedInserted: Int,
+        val pendingInserted: Int,
+        val healed: Int,
+        val hitBaselineAnchor: Boolean,
+    )
+
     private suspend fun persistScreenTimeline(
         sessionId: Long,
         bubbles: List<DetectedBubble>,
@@ -652,7 +928,9 @@ class TranslationCoordinator(
         dateDividers: List<Pair<Int, String>>,
         saveNow: Long,
         glossaryId: String,
-    ): Pair<Int, Int> = persistMutex.withLock {
+        allowBlankTranslation: Boolean = false,
+        baselineVerifiedIds: Set<Long> = emptySet(),
+    ): PersistStats = persistMutex.withLock {
         val quoteTransByReplyId = hashMapOf<String, String>()
         val pairedQuoteIds = hashSetOf<String>()
         for (i in 0 until bubbles.size - 1) {
@@ -667,9 +945,10 @@ class TranslationCoordinator(
         }
 
         val visible = bubbles.filter { b ->
-            b.id !in pairedQuoteIds && results[b.id]?.translation?.isNotBlank() == true
+            val tr = results[b.id]
+            b.id !in pairedQuoteIds && tr != null && (allowBlankTranslation || tr.translation.isNotBlank())
         }
-        if (visible.isEmpty()) return@withLock 0 to 0
+        if (visible.isEmpty()) return@withLock PersistStats(0, 0, 0, false)
 
         val verified = db.messageDao().allVerifiedAsc(sessionId).map { it.toTimelineNode() }
         val pendingAll = db.messageDao().allPendingAsc(sessionId)
@@ -793,7 +1072,9 @@ class TranslationCoordinator(
         if (plan.verifiedInserted.isNotEmpty() || plan.pendingInserted.isNotEmpty() || healedTotal > 0) {
             db.sessionDao().touch(sessionId, saveNow, glossaryId)
         }
-        plan.pendingInserted.size to healedTotal
+        val hitBaseline = baselineVerifiedIds.isNotEmpty() &&
+            plan.verifiedMatched.any { it.existingId in baselineVerifiedIds }
+        PersistStats(plan.verifiedInserted.size, plan.pendingInserted.size, healedTotal, hitBaseline)
     }
 
     private suspend fun promoteBatchLocked(sessionId: Long, batchId: Long, targetDate: String): Int {

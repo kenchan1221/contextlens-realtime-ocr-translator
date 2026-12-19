@@ -32,6 +32,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.text.InputType
 import android.util.DisplayMetrics
@@ -73,6 +76,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -81,6 +85,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -129,6 +135,20 @@ class TranslatorOverlayService : Service() {
     private var notesView: View? = null
     private var notesListContainer: LinearLayout? = null
     private var notesStatusView: TextView? = null
+    private var quickMenuView: View? = null
+    private var quickMenuParams: WindowManager.LayoutParams? = null
+    private var quickMenuPauseLabel: TextView? = null
+    private var quickMenuPauseIcon: TextView? = null
+    private var quickMenuPauseBadge: GradientDrawable? = null
+    private var quickMenuBurstLabel: TextView? = null
+    private var quickMenuVisible = false
+    private var replyToastView: View? = null
+    private var replyToastParams: WindowManager.LayoutParams? = null
+    private var replyToastKorean: TextView? = null
+    private var replyToastNote: TextView? = null
+    private var replyToastDismissJob: Job? = null
+    private var lastAutoReplyDraft: String = ""
+    private var lastAutoReplySuggestions: List<ReplySuggestion> = emptyList()
     private var replyCardView: View? = null
     private var replyCardParams: WindowManager.LayoutParams? = null
     private var replyDraftInput: EditText? = null
@@ -139,6 +159,12 @@ class TranslatorOverlayService : Service() {
 
     private var scanJob: Job? = null
     private var autoLoopJob: Job? = null
+    private var burstProducerJob: Job? = null
+    private var burstConsumerJob: Job? = null
+    private var burstDrainJob: Job? = null
+    private var burstFrameChannel: Channel<Bitmap>? = null
+    private val burstQueuedCount = AtomicInteger(0)
+    private var bgTranslateJob: Job? = null
     private var replyJob: Job? = null
     private var lastPlaced: List<PlacedBubble> = emptyList()
     private var lastScreenContext: List<ContextTurn> = emptyList()
@@ -149,7 +175,16 @@ class TranslatorOverlayService : Service() {
     private var lastInputBarRect: BoxRect? = null
     private var lastKeyboardTopY = -1
     private var isPaused = false
+    private var isCapturedContentVisible = true
     private var isKeyboardOpen = false
+    private var isBurstCapturing = false
+    private var burstCapturedCount = 0
+    private var burstSyncedAlerted = false
+    private val burstTouchedSessions = linkedSetOf<Long>()
+    private val burstBaselineBySession = hashMapOf<Long, Set<Long>>()
+    private var bgTranslateDone = 0
+    private var bgTranslateTotal = 0
+    private var bgTranslateArtist = ""
     private var keyboardClosedStreak = 0
     private var overlayHiddenByUser = false
     private var notesVisible = false
@@ -165,6 +200,55 @@ class TranslatorOverlayService : Service() {
             mainHandler.post {
                 _state.update { it.copy(statusText = "螢幕擷取已停止") }
                 stopSelf()
+            }
+        }
+
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            mainHandler.post { handleCapturedContentVisibilityChanged(isVisible) }
+        }
+    }
+
+    private fun handleCapturedContentVisibilityChanged(visible: Boolean) {
+        if (isCapturedContentVisible == visible) return
+        isCapturedContentVisible = visible
+        if (!visible) {
+            // Single-app screen share moved to Recents / Home / background — auto-hide ALL overlays immediately
+            scanJob?.cancel()
+            replyJob?.cancel()
+            isScanning = false
+            isTranslatingReply = false
+            autoPendingScan = false
+            pillPool?.clearAll()
+            lastPlaced = emptyList()
+            lastDetectedSig = emptyList()
+            setNotesVisible(false)
+            setQuickMenuVisible(false)
+            setReplyCardVisible(false)
+            hideReplyToast()
+            bubbleView?.visibility = View.GONE
+            _state.update {
+                it.copy(
+                    statusText = "目標應用程式在背景，已自動隱藏覆蓋層",
+                    placedBubbles = emptyList(),
+                )
+            }
+        } else {
+            // User returned to the shared app — seamlessly restore floating orb & auto-translation
+            updatePillAppearance()
+            bubbleView?.visibility = View.VISIBLE
+            _state.update {
+                it.copy(
+                    statusText = when {
+                        isPaused -> "已暫停（點懸浮球開啟功能表即可恢復）"
+                        isBurstCapturing -> "純掃描中（並行抓幀）"
+                        else -> "自動監控中"
+                    }
+                )
+            }
+            if (!isPaused && !isBurstCapturing && !overlayHiddenByUser && !isKeyboardOpen) {
+                diffTracker.reset()
+                autoPendingScan = true
+                lastAutoChangeMs = System.currentTimeMillis() - 250L
             }
         }
     }
@@ -187,6 +271,11 @@ class TranslatorOverlayService : Service() {
             }
             ACTION_TOGGLE_PAUSE -> {
                 setPaused(!isPaused)
+                return START_STICKY
+            }
+            ACTION_TOGGLE_BURST -> {
+                if (isPaused) setPaused(false)
+                if (isBurstCapturing) stopBurstCaptureAndTranslate() else startBurstCapture()
                 return START_STICKY
             }
             ACTION_RESCAN -> {
@@ -220,6 +309,12 @@ class TranslatorOverlayService : Service() {
 
                 isPaused = false
                 isKeyboardOpen = false
+                isBurstCapturing = false
+                burstCapturedCount = 0
+                burstSyncedAlerted = false
+                bgTranslateDone = 0
+                bgTranslateTotal = 0
+                bgTranslateArtist = ""
                 keyboardClosedStreak = 0
                 overlayHiddenByUser = false
                 lastInputBarRect = null
@@ -377,29 +472,32 @@ class TranslatorOverlayService : Service() {
             context = this,
             windowManager = windowManager,
             initialSize = 20,
-            onDoubleTapBubble = { toggleNotesDrawer() },
+            onDoubleTapBubble = {},
             onSwipeDismiss = { swipedOlder -> onUserSwipedOnBubble(swipedOlder) },
             onBringTopControlsToFront = { bringControlsToFront() },
         )
 
-        // 2. Draggable floating control pill (closed keyboard: tap=toggle show; open keyboard: tap=translate reply)
-        val sizePx = dp(48)
+        // 2. Sleek frosted floating orb (inspired by One UI 7 Air Command)
+        val sizePx = dp(46)
         val container = FrameLayout(this)
-        val bg = GradientDrawable().apply {
+        val bg = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(COLOR_PILL_TRANSLATE_START, COLOR_PILL_TRANSLATE_END),
+        ).apply {
             shape = GradientDrawable.OVAL
-            setColor(COLOR_PILL_TRANSLATE)
-            setStroke(dp(1), Color.argb(160, 255, 255, 255))
+            setStroke(dp(1), Color.argb(135, 255, 255, 255))
         }
         container.background = bg
-        container.elevation = dp(6).toFloat()
+        container.elevation = dp(8).toFloat()
         bubbleBg = bg
 
         val lbl = TextView(this).apply {
             text = "譯"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             gravity = Gravity.CENTER
+            setShadowLayer(4f, 0f, 1f, Color.argb(90, 0, 0, 0))
         }
         container.addView(lbl, FrameLayout.LayoutParams(sizePx, sizePx))
         bubbleLabel = lbl
@@ -412,7 +510,7 @@ class TranslatorOverlayService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenW - sizePx - dp(12)
+            x = screenW - sizePx - dp(10)
             y = (screenH * 0.42f).roundToInt()
         }
         setupBubbleTouch(container, bp)
@@ -420,19 +518,299 @@ class TranslatorOverlayService : Service() {
         bubbleView = container
         bubbleParams = bp
 
-        // 3. Bottom floating notes drawer & floating Reply Helper Card (initially GONE)
+        // 3. One UI 7 frosted quick-menu, auto-copy toast banner, notes drawer, & reply helper card
+        buildQuickMenu()
+        buildReplyToastBanner()
         buildNotesDrawer()
         buildReplyHelperCard()
     }
 
     private fun updatePillAppearance() {
+        val lbl = bubbleLabel
+        val bg = bubbleBg
+        if (isPaused) {
+            lbl?.text = "⏸"
+            lbl?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            bg?.colors = intArrayOf(COLOR_PILL_PAUSED_START, COLOR_PILL_PAUSED_END)
+            bg?.setStroke(dp(1), Color.argb(100, 255, 255, 255))
+            bubbleView?.alpha = 0.78f
+            return
+        }
+        bubbleView?.alpha = 1.0f
+        bg?.setStroke(dp(1), Color.argb(145, 255, 255, 255))
+        if (isBurstCapturing) {
+            val txt = when {
+                burstSyncedAlerted -> "✓"
+                burstCapturedCount > 0 -> "+${min(999, burstCapturedCount)}"
+                else -> "錄"
+            }
+            lbl?.text = txt
+            lbl?.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (txt.length >= 3) 12f else 15.5f)
+            bg?.colors = if (burstSyncedAlerted) {
+                intArrayOf(COLOR_PILL_BURST_SYNCED_START, COLOR_PILL_BURST_SYNCED_END)
+            } else {
+                intArrayOf(COLOR_PILL_BURST_START, COLOR_PILL_BURST_END)
+            }
+            return
+        }
         val label = when {
             isScanning || isTranslatingReply -> "…"
             isKeyboardOpen -> "韓"
             else -> "譯"
         }
-        bubbleLabel?.text = label
-        bubbleBg?.setColor(if (isKeyboardOpen) COLOR_PILL_REPLY else COLOR_PILL_TRANSLATE)
+        lbl?.text = label
+        lbl?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        bg?.colors = if (isKeyboardOpen) {
+            intArrayOf(COLOR_PILL_REPLY_START, COLOR_PILL_REPLY_END)
+        } else {
+            intArrayOf(COLOR_PILL_TRANSLATE_START, COLOR_PILL_TRANSLATE_END)
+        }
+    }
+
+    private fun buildQuickMenu() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(16), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(232, 46, 48, 56)) // One UI 7 frosted dark slate
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(1), Color.argb(60, 255, 255, 255))
+            }
+            elevation = dp(12).toFloat()
+            visibility = View.GONE
+        }
+
+        fun menuRow(
+            iconText: String,
+            badgeStart: Int,
+            badgeEnd: Int,
+            titleText: String,
+            onClick: () -> Unit,
+        ): Triple<LinearLayout, TextView, Pair<TextView, GradientDrawable>> {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(8), dp(6), dp(8))
+                setOnClickListener {
+                    setQuickMenuVisible(false)
+                    onClick()
+                }
+            }
+            val badgeBg = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(badgeStart, badgeEnd),
+            ).apply { shape = GradientDrawable.OVAL }
+            val icon = TextView(this).apply {
+                text = iconText
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                background = badgeBg
+                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            }
+            val title = TextView(this).apply {
+                text = titleText
+                setTextColor(Color.rgb(244, 246, 250))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(12) }
+            }
+            row.addView(icon)
+            row.addView(title)
+            return Triple(row, title, icon to badgeBg)
+        }
+
+        val (pauseRow, pauseTitle, pauseIconPair) = menuRow(
+            "⏸", Color.rgb(245, 158, 11), Color.rgb(217, 119, 6), "暫停翻譯"
+        ) { setPaused(!isPaused) }
+        quickMenuPauseLabel = pauseTitle
+        quickMenuPauseIcon = pauseIconPair.first
+        quickMenuPauseBadge = pauseIconPair.second
+
+        val (burstRow, burstTitle, _) = menuRow(
+            "⚡", Color.rgb(16, 185, 129), Color.rgb(5, 150, 105), "極速純掃描"
+        ) {
+            if (isPaused) setPaused(false)
+            if (isBurstCapturing) stopBurstCaptureAndTranslate() else startBurstCapture()
+        }
+        quickMenuBurstLabel = burstTitle
+
+        val (replyRow, _, _) = menuRow(
+            "韓", Color.rgb(139, 92, 246), Color.rgb(109, 40, 217), "韓文回覆助手"
+        ) { openReplyHelperManual() }
+
+        val (stopRow, _, _) = menuRow(
+            "✕", Color.rgb(239, 68, 68), Color.rgb(185, 28, 28), "結束服務"
+        ) { stopSelf() }
+
+        root.addView(pauseRow)
+        root.addView(burstRow)
+        root.addView(replyRow)
+        root.addView(stopRow)
+
+        val mp = WindowManager.LayoutParams(
+            dp(208),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = (screenH * 0.35f).roundToInt()
+        }
+        root.setOnTouchListener { _, ev ->
+            if (ev.action == MotionEvent.ACTION_OUTSIDE) {
+                setQuickMenuVisible(false)
+                true
+            } else {
+                false
+            }
+        }
+        windowManager.addView(root, mp)
+        quickMenuView = root
+        quickMenuParams = mp
+    }
+
+    private fun setQuickMenuVisible(show: Boolean) {
+        quickMenuVisible = show
+        val mv = quickMenuView ?: return
+        val mp = quickMenuParams ?: return
+        if (show) {
+            if (isPaused) {
+                quickMenuPauseLabel?.text = "開啟翻譯"
+                quickMenuPauseIcon?.text = "▶"
+                quickMenuPauseBadge?.colors = intArrayOf(Color.rgb(34, 197, 94), Color.rgb(21, 128, 61))
+            } else {
+                quickMenuPauseLabel?.text = "暫停翻譯"
+                quickMenuPauseIcon?.text = "⏸"
+                quickMenuPauseBadge?.colors = intArrayOf(Color.rgb(245, 158, 11), Color.rgb(217, 119, 6))
+            }
+            quickMenuBurstLabel?.text = if (isBurstCapturing) "完成掃描並翻譯" else "極速純掃描"
+
+            // Position right next to the floating orb (left or right side, vertically clamped)
+            val bp = bubbleParams
+            val menuW = dp(208)
+            val estMenuH = dp(290)
+            if (bp != null) {
+                val onLeft = bp.x + bp.width / 2 < screenW / 2
+                mp.x = if (onLeft) dp(14) else max(dp(14), screenW - menuW - dp(14))
+                mp.y = (bp.y - estMenuH / 3).coerceIn(dp(48), max(dp(48), screenH - estMenuH - dp(40)))
+            }
+            runCatching { windowManager.updateViewLayout(mv, mp) }
+            mv.visibility = View.VISIBLE
+        } else {
+            mv.visibility = View.GONE
+            diffTracker.reset()
+        }
+    }
+
+    /** Compact auto-dismissing confirmation toast shown above the input bar after 1-tap auto-copy. */
+    private fun buildReplyToastBanner() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(242, 26, 24, 42))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.argb(140, 167, 139, 250))
+            }
+            elevation = dp(10).toFloat()
+            visibility = View.GONE
+            setOnClickListener {
+                hideReplyToast()
+                replyDraftInput?.setText(lastAutoReplyDraft)
+                replyDraftInput?.setSelection(lastAutoReplyDraft.length)
+                renderReplySuggestions(lastAutoReplySuggestions, 0L)
+                setReplyCardVisible(true)
+            }
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        topRow.addView(TextView(this).apply {
+            text = "✓ 已複製韓文回覆（點剪貼簿貼上）"
+            setTextColor(Color.rgb(196, 181, 253))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        topRow.addView(TextView(this).apply {
+            text = "修改 ›"
+            setTextColor(Color.rgb(160, 170, 190))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        })
+        root.addView(topRow)
+
+        val ko = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        root.addView(ko)
+        replyToastKorean = ko
+
+        val note = TextView(this).apply {
+            setTextColor(Color.rgb(168, 176, 196))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
+        root.addView(note)
+        replyToastNote = note
+
+        val tp = WindowManager.LayoutParams(
+            max(dp(240), screenW - dp(32)),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = dp(16)
+            y = (screenH * 0.36f).roundToInt()
+        }
+        windowManager.addView(root, tp)
+        replyToastView = root
+        replyToastParams = tp
+    }
+
+    private fun showAutoCopiedBanner(draft: String, best: ReplySuggestion, all: List<ReplySuggestion>) {
+        lastAutoReplyDraft = draft
+        lastAutoReplySuggestions = all
+        val tv = replyToastView ?: return
+        val tp = replyToastParams ?: return
+        replyToastKorean?.text = best.korean
+        replyToastNote?.text = best.note.ifBlank { "親切自然韓文" }
+        replyToastNote?.visibility = if (best.note.isBlank()) View.GONE else View.VISIBLE
+
+        val sy = screenH.toFloat() / max(1, captureH)
+        val inputTop = when {
+            lastInputBarRect != null -> (lastInputBarRect!!.top * sy).roundToInt()
+            lastKeyboardTopY > 0 -> ((lastKeyboardTopY - captureH * 0.065f) * sy).roundToInt()
+            else -> (screenH * 0.52f).roundToInt()
+        }
+        tp.width = max(dp(240), screenW - dp(32))
+        tp.y = (inputTop - dp(104)).coerceIn(dp(44), max(dp(44), screenH - dp(160)))
+        runCatching { windowManager.updateViewLayout(tv, tp) }
+        tv.visibility = View.VISIBLE
+
+        replyToastDismissJob?.cancel()
+        replyToastDismissJob = serviceScope.launch {
+            delay(4500L)
+            hideReplyToast()
+        }
+    }
+
+    private fun hideReplyToast() {
+        replyToastDismissJob?.cancel()
+        replyToastView?.visibility = View.GONE
     }
 
     private fun bringControlsToFront() {
@@ -442,6 +820,22 @@ class TranslatorOverlayService : Service() {
             runCatching {
                 windowManager.removeViewImmediate(bv)
                 windowManager.addView(bv, bp)
+            }
+        }
+        val mv = quickMenuView
+        val mp = quickMenuParams
+        if (quickMenuVisible && mv != null && mp != null) {
+            runCatching {
+                windowManager.removeViewImmediate(mv)
+                windowManager.addView(mv, mp)
+            }
+        }
+        val tv = replyToastView
+        val tp = replyToastParams
+        if (tv != null && tp != null && tv.visibility == View.VISIBLE) {
+            runCatching {
+                windowManager.removeViewImmediate(tv)
+                windowManager.addView(tv, tp)
             }
         }
         val nv = notesView
@@ -581,18 +975,10 @@ class TranslatorOverlayService : Service() {
             setOnClickListener { onClick() }
         }
 
-        val btnReply = chipBtn("回覆翻韓") {
-            setNotesVisible(false)
-            openReplyHelperManual()
-        }
         val btnRescan = chipBtn("重掃") {
             overlayHiddenByUser = false
             lastDetectedSig = emptyList()
-            if (!isKeyboardOpen) triggerScan(isAuto = false)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(6)
-            }
+            if (!isKeyboardOpen && !isBurstCapturing) triggerScan(isAuto = false)
         }
         val btnClear = chipBtn("隱藏") {
             overlayHiddenByUser = true
@@ -608,7 +994,6 @@ class TranslatorOverlayService : Service() {
                 marginStart = dp(6)
             }
         }
-        header.addView(btnReply)
         header.addView(btnRescan)
         header.addView(btnClear)
         header.addView(btnClose)
@@ -1095,9 +1480,20 @@ class TranslatorOverlayService : Service() {
     }
 
     private fun onBubbleTap() {
-        if (isPaused) return
+        if (isPaused) {
+            setQuickMenuVisible(!quickMenuVisible)
+            return
+        }
+        if (isBurstCapturing) {
+            stopBurstCaptureAndTranslate()
+            return
+        }
         if (replyCardVisible) {
             setReplyCardVisible(false)
+            return
+        }
+        if (quickMenuVisible) {
+            setQuickMenuVisible(false)
             return
         }
         if (isTranslatingReply) return
@@ -1105,9 +1501,12 @@ class TranslatorOverlayService : Service() {
             triggerReplyTranslate(preCapturedFrame = null, preRect = lastInputBarRect)
             return
         }
-        if (isScanning) return
+        if (isScanning) {
+            setQuickMenuVisible(true)
+            return
+        }
 
-        // Quick live keyboard check in case the user opened the keyboard between 260ms watcher ticks
+        // Quick live keyboard check in case user opened the keyboard right before tapping the pill
         serviceScope.launch {
             val frame = acquireLatestBitmap()
             if (frame != null) {
@@ -1123,17 +1522,8 @@ class TranslatorOverlayService : Service() {
                 }
                 frame.recycle()
             }
-            // Keyboard is closed: toggle visibility of automatic overlays (no manual-scan mode)
-            if (overlayHiddenByUser || (pillPool?.activeCount ?: 0) == 0) {
-                overlayHiddenByUser = false
-                lastDetectedSig = emptyList()
-                diffTracker.reset()
-                triggerScan(isAuto = true)
-            } else {
-                overlayHiddenByUser = true
-                pillPool?.clearAll()
-                _state.update { it.copy(statusText = "已隱藏覆蓋（再點「譯」恢復自動翻譯）") }
-            }
+            // Keyboard is closed: open the One UI 7 style floating quick menu
+            setQuickMenuVisible(true)
         }
     }
 
@@ -1141,6 +1531,7 @@ class TranslatorOverlayService : Service() {
         replyJob?.cancel()
         replyJob = serviceScope.launch {
             isTranslatingReply = true
+            hideReplyToast()
             updatePillAppearance()
             val wasCardVisible = replyCardVisible
             val wasPillVisible = bubbleView?.visibility == View.VISIBLE
@@ -1156,15 +1547,8 @@ class TranslatorOverlayService : Service() {
                         if (ownedFrame != null) break
                         delay(26L)
                     }
-                    if (wasPillVisible && !isPaused) bubbleView?.visibility = View.VISIBLE
+                    if (wasPillVisible) bubbleView?.visibility = View.VISIBLE
                 }
-
-                replyListContainer?.removeAllViews()
-                replyStatusView?.text = "讀取輸入框文字中…"
-                setReplyCardFocusable(false)
-                positionReplyCardAboveInput()
-                replyCardVisible = true
-                replyCardView?.visibility = View.VISIBLE
 
                 val hintY = osHintKbTopCaptureY()
                 val draft = withContext(Dispatchers.Default) {
@@ -1176,10 +1560,7 @@ class TranslatorOverlayService : Service() {
                             withContext(Dispatchers.Main.immediate) { handleKeyboardDetected(kb) }
                         }
                         if (rect != null) {
-                            withContext(Dispatchers.Main.immediate) {
-                                updateInputBarCrop(f, rect)
-                                positionReplyCardAboveInput()
-                            }
+                            withContext(Dispatchers.Main.immediate) { updateInputBarCrop(f, rect) }
                             ocrEngine.readInputDraft(f, rect)
                         } else {
                             ""
@@ -1196,22 +1577,26 @@ class TranslatorOverlayService : Service() {
                 ownedFrame?.recycle()
                 ownedFrame = null
 
-                replyDraftInput?.setText(draft)
-                replyDraftInput?.setSelection(draft.length)
-
                 if (draft.isBlank()) {
-                    replyStatusView?.text = "未能從輸入框讀到文字，請直接輸入或貼上後點「翻譯」。"
+                    // Couldn't read input box: open editable card so user can type directly
+                    replyDraftInput?.setText("")
+                    replyListContainer?.removeAllViews()
+                    replyStatusView?.text = "未能從輸入框讀到文字，請直接輸入後點「翻譯」（會自動複製）。"
+                    setReplyCardVisible(true)
                     return@launch
                 }
-                runReplyTranslationLocked(draft)
+
+                // 1-tap auto-copy mode: translate directly to the best friendly Korean & copy immediately!
+                runReplyTranslationLocked(draft, autoCopyAndToast = !wasCardVisible)
             } catch (e: DeepSeekApiException) {
-                replyStatusView?.text = e.message ?: "DeepSeek 錯誤"
+                Toast.makeText(this@TranslatorOverlayService, e.message ?: "DeepSeek 錯誤", Toast.LENGTH_LONG).show()
+                if (replyCardVisible) replyStatusView?.text = e.message ?: "DeepSeek 錯誤"
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
-                replyStatusView?.text = "讀取或翻譯失敗：${e.message?.take(60)}"
+                Toast.makeText(this@TranslatorOverlayService, "讀取或翻譯失敗：${e.message?.take(50)}", Toast.LENGTH_SHORT).show()
             } finally {
                 ownedFrame?.let { if (!it.isRecycled) it.recycle() }
-                if (wasPillVisible && !isPaused) bubbleView?.visibility = View.VISIBLE
+                if (wasPillVisible) bubbleView?.visibility = View.VISIBLE
                 isTranslatingReply = false
                 updatePillAppearance()
             }
@@ -1224,7 +1609,7 @@ class TranslatorOverlayService : Service() {
             isTranslatingReply = true
             updatePillAppearance()
             try {
-                runReplyTranslationLocked(draft)
+                runReplyTranslationLocked(draft, autoCopyAndToast = false)
             } catch (e: DeepSeekApiException) {
                 replyStatusView?.text = e.message ?: "DeepSeek 錯誤"
             } catch (e: Exception) {
@@ -1237,24 +1622,43 @@ class TranslatorOverlayService : Service() {
         }
     }
 
-    private suspend fun runReplyTranslationLocked(draft: String) {
+    private suspend fun runReplyTranslationLocked(draft: String, autoCopyAndToast: Boolean) {
         val settings = app.settingsStore.load()
         if (settings.apiKey.isBlank()) {
-            replyStatusView?.text = "尚未設定 DEEPSEEK_API_KEY，請先至主程式「設定」填入。"
+            Toast.makeText(this, "尚未設定 DEEPSEEK_API_KEY", Toast.LENGTH_LONG).show()
+            if (replyCardVisible) replyStatusView?.text = "尚未設定 DEEPSEEK_API_KEY，請先至主程式「設定」填入。"
             return
         }
-        replyListContainer?.removeAllViews()
-        replyStatusView?.text = "依近期對話脈絡翻譯成韓文中…"
+        if (replyCardVisible) {
+            replyListContainer?.removeAllViews()
+            replyStatusView?.text = "依近期對話脈絡翻譯成親切韓文中…"
+        }
         val extraCtx = lastScreenContext
         val result = withContext(Dispatchers.IO) {
             app.coordinator.translateUserReply(draft, settings, extraContext = extraCtx)
         }
-        renderReplySuggestions(result.suggestions, result.latencyMs)
+        val best = result.suggestions.firstOrNull()
+        if (best != null) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("ContextLens reply", best.korean))
+            vibrateShort()
+        }
+        if (autoCopyAndToast && best != null) {
+            showAutoCopiedBanner(draft, best, result.suggestions)
+        } else {
+            replyDraftInput?.setText(draft)
+            replyDraftInput?.setSelection(draft.length)
+            renderReplySuggestions(result.suggestions, result.latencyMs)
+            if (!replyCardVisible) setReplyCardVisible(true)
+            if (best != null) {
+                Toast.makeText(this, "已自動複製親切韓文回覆", Toast.LENGTH_SHORT).show()
+            }
+        }
         _state.update {
             it.copy(
                 lastLatencyMs = result.latencyMs,
                 apiCalls = it.apiCalls + 1,
-                statusText = "已產生韓文回覆建議（${result.latencyMs}ms）",
+                statusText = if (best != null) "已自動複製親切韓文（${result.latencyMs}ms）" else "未能產生韓文回覆",
             )
         }
     }
@@ -1265,8 +1669,12 @@ class TranslatorOverlayService : Service() {
         if (paused) {
             scanJob?.cancel()
             replyJob?.cancel()
+            abortBurstPipeline()
             isScanning = false
             isTranslatingReply = false
+            isBurstCapturing = false
+            burstCapturedCount = 0
+            burstSyncedAlerted = false
             autoLoopJob?.cancel()
             autoPendingScan = false
             isKeyboardOpen = false
@@ -1281,12 +1689,19 @@ class TranslatorOverlayService : Service() {
             lastDetectedSig = emptyList()
             setNotesVisible(false)
             setReplyCardVisible(false)
-            bubbleView?.visibility = View.GONE
+            setQuickMenuVisible(false)
+            hideReplyToast()
+            // Keep the subtle frosted gray orb visible when paused so the user can always tap to resume without needing the notification shade
+            updatePillAppearance()
+            bubbleView?.visibility = View.VISIBLE
             _state.update {
                 it.copy(
                     isPaused = true,
                     isKeyboardOpen = false,
-                    statusText = "已暫停（點通知欄「開啟」恢復）",
+                    isBurstCapturing = false,
+                    burstCapturedCount = 0,
+                    burstSyncedToExisting = false,
+                    statusText = "已暫停（點懸浮球開啟功能表即可恢復）",
                     placedBubbles = emptyList(),
                 )
             }
@@ -1307,23 +1722,409 @@ class TranslatorOverlayService : Service() {
     }
 
     private fun applySettings() {
-        val s = app.settingsStore.load()
-        _state.update { it.copy(displayMode = s.displayMode) }
         autoLoopJob?.cancel()
         autoPendingScan = false
         diffTracker.reset()
-        if (isPaused) return
+        if (isPaused || isBurstCapturing) return
         autoLoopJob = serviceScope.launch {
-            if (lastPlaced.isEmpty() && !overlayHiddenByUser && !isKeyboardOpen && !replyCardVisible) {
+            if (lastPlaced.isEmpty() && !overlayHiddenByUser && !isKeyboardOpen && !replyCardVisible && !isBurstCapturing) {
                 delay(300L)
-                if (!isScanning && !overlayHiddenByUser && !isPaused && !isKeyboardOpen && !replyCardVisible) {
+                if (!isScanning && !overlayHiddenByUser && !isPaused && !isKeyboardOpen && !replyCardVisible && !isBurstCapturing) {
                     triggerScan(isAuto = true)
                 }
             }
             runAutoWatchLoop()
         }
-        if (s.displayMode == OverlayDisplayMode.NOTES_ONLY) {
-            pillPool?.clearAll()
+    }
+
+    private fun vibrateShort() {
+        runCatching {
+            val effect = VibrationEffect.createOneShot(90L, VibrationEffect.DEFAULT_AMPLITUDE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator?.vibrate(effect)
+            } else {
+                @Suppress("DEPRECATION")
+                val v = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                v?.vibrate(effect)
+            }
+        }
+    }
+
+    private fun abortBurstPipeline() {
+        burstProducerJob?.cancel()
+        burstConsumerJob?.cancel()
+        burstDrainJob?.cancel()
+        burstProducerJob = null
+        burstConsumerJob = null
+        burstDrainJob = null
+        burstFrameChannel?.let { ch ->
+            ch.close()
+            while (true) {
+                val bmp = ch.tryReceive().getOrNull() ?: break
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+        burstFrameChannel = null
+        burstQueuedCount.set(0)
+    }
+
+    private fun startBurstCapture() {
+        if (isBurstCapturing || isPaused) return
+        scanJob?.cancel()
+        autoLoopJob?.cancel()
+        replyJob?.cancel()
+        abortBurstPipeline()
+        isScanning = false
+        isTranslatingReply = false
+        autoPendingScan = false
+        overlayHiddenByUser = false
+        pillPool?.clearAll()
+        lastPlaced = emptyList()
+        lastDetectedSig = emptyList()
+        setNotesVisible(false)
+        setReplyCardVisible(false)
+        setQuickMenuVisible(false)
+
+        isBurstCapturing = true
+        burstCapturedCount = 0
+        burstSyncedAlerted = false
+        burstTouchedSessions.clear()
+        burstBaselineBySession.clear()
+        val channel = Channel<Bitmap>(capacity = 24)
+        burstFrameChannel = channel
+        burstQueuedCount.set(0)
+        updatePillAppearance()
+        _state.update {
+            it.copy(
+                isBurstCapturing = true,
+                burstCapturedCount = 0,
+                burstSyncedToExisting = false,
+                statusText = "純掃描中（並行抓幀）：可用正常速度滑動，滑完點懸浮球開始翻譯",
+                placedBubbles = emptyList(),
+            )
+        }
+        refreshNotification()
+        Toast.makeText(this, "極速純掃描開始（並行緩衝）：可正常速度滑動，滑完點懸浮球結束", Toast.LENGTH_SHORT).show()
+        burstProducerJob = serviceScope.launch { runBurstProducer(channel) }
+        burstConsumerJob = serviceScope.launch { runBurstConsumer(channel) }
+    }
+
+    /**
+     * Ultra-lightweight Producer (~110ms cadence, ~1ms luma diff): grabs frames continuously without
+     * ever blocking on ML Kit OCR, enqueueing only frames where the chat region actually moved.
+     */
+    private suspend fun runBurstProducer(channel: Channel<Bitmap>) {
+        var lastGrid: IntArray? = null
+        while (serviceScope.isActive && isBurstCapturing && !isPaused) {
+            delay(110L)
+            val frame = acquireLatestBitmap() ?: continue
+
+            val grid = sampleChatLumaGrid(frame)
+            val prev = lastGrid
+            if (prev != null && meanGridDiff(prev, grid) < 4.5f) {
+                frame.recycle()
+                continue
+            }
+
+            if (channel.trySend(frame).isSuccess) {
+                lastGrid = grid
+                val queued = burstQueuedCount.incrementAndGet()
+                if (queued >= 3) {
+                    _state.update {
+                        it.copy(statusText = "純掃描已收錄 $burstCapturedCount 則（緩衝待處理 $queued 幀）")
+                    }
+                }
+            } else {
+                // Bounded queue full (24 frames in RAM) — drop frame safely without leaking
+                frame.recycle()
+            }
+        }
+    }
+
+    /** Samples a 16x24 luma grid over the central chat region (~1ms) for fast scroll-motion gating. */
+    private fun sampleChatLumaGrid(frame: Bitmap): IntArray {
+        val cols = 16
+        val rows = 24
+        val out = IntArray(cols * rows)
+        val w = frame.width
+        val h = frame.height
+        val x0 = (w * 0.14f).roundToInt().coerceIn(0, max(0, w - 1))
+        val x1 = (w * 0.86f).roundToInt().coerceIn(x0 + 1, w)
+        val y0 = (h * 0.14f).roundToInt().coerceIn(0, max(0, h - 1))
+        val y1 = (h * 0.86f).roundToInt().coerceIn(y0 + 1, h)
+        var idx = 0
+        for (r in 0 until rows) {
+            val py = (y0 + (y1 - y0) * r / rows).coerceIn(0, h - 1)
+            for (c in 0 until cols) {
+                val px = (x0 + (x1 - x0) * c / cols).coerceIn(0, w - 1)
+                val p = frame.getPixel(px, py)
+                out[idx++] = (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+            }
+        }
+        return out
+    }
+
+    private fun meanGridDiff(a: IntArray, b: IntArray): Float {
+        if (a.size != b.size || a.isEmpty()) return 255f
+        var sum = 0
+        for (i in a.indices) sum += abs(a[i] - b[i])
+        return sum.toFloat() / a.size
+    }
+
+    /**
+     * Background Consumer: drains frames from the bounded channel in order, runs offline BubbleDetector
+     * + ML Kit OCR + fuzzy timeline ingestion, and recycles every bitmap immediately after OCR.
+     */
+    private suspend fun runBurstConsumer(channel: Channel<Bitmap>) {
+        var lastBurstSig: List<Pair<String, BoxRect>> = emptyList()
+        val maxGap = (captureW * 0.065f).roundToInt()
+        val maxDx = (captureW * 0.055f).roundToInt()
+
+        for (frame in channel) {
+            try {
+                if (isPaused) continue
+                val settings = app.settingsStore.load()
+                val det = withContext(Dispatchers.Default) {
+                    BubbleDetector.detect(frame, preserveEmojis = false)
+                }
+                if (det.isBlank) continue
+
+                val sig = det.bubbles.map { it.visualHash to it.bodyRect }
+                if (sig == lastBurstSig) continue
+
+                val pairedQuoteIndices = hashSetOf<Int>()
+                for (i in det.bubbles.indices) {
+                    val cur = det.bubbles[i]
+                    val next = det.bubbles.getOrNull(i + 1) ?: continue
+                    if (cur.isQuoteCard && !next.isQuoteCard &&
+                        next.alignment == cur.alignment &&
+                        abs(next.bbox.left - cur.bbox.left) <= maxDx &&
+                        (next.bbox.top - cur.bbox.bottom) in -6..maxGap
+                    ) {
+                        pairedQuoteIndices.add(i)
+                    }
+                }
+
+                val rawHeaderTitle = withContext(Dispatchers.Default) {
+                    ocrEngine.readHeaderTitle(frame, det.chatRoi.top)
+                }
+                val batchOcr = withContext(Dispatchers.Default) {
+                    ocrEngine.readScreenBatch(frame, det.bubbles, pairedQuoteIndices, det.dateDividerRects)
+                }
+                lastBurstSig = sig
+
+                val validBubbles = mutableListOf<DetectedBubble>()
+                for (i in det.bubbles.indices) {
+                    val b = det.bubbles[i]
+                    val ocr = batchOcr.bubbles[i]
+                    if (KoreanOcrEngine.isVoiceNoteText(ocr.bodyText)) continue
+                    if (!KoreanOcrEngine.isTranslatable(ocr.bodyText, requireHangul = settings.requireHangul)) continue
+                    validBubbles.add(
+                        b.copy(
+                            ocrText = ocr.bodyText,
+                            replyToText = ocr.replyToText,
+                            quoteHeaderText = ocr.quoteHeaderText,
+                            sentTimeMin = ocr.sentTimeMin,
+                        )
+                    )
+                }
+                for (i in validBubbles.indices) {
+                    val cur = validBubbles[i]
+                    if (!cur.isQuoteCard) continue
+                    val next = validBubbles.getOrNull(i + 1)
+                    val stackedAboveReply = next != null &&
+                        !next.isQuoteCard &&
+                        next.alignment == cur.alignment &&
+                        abs(next.bbox.left - cur.bbox.left) <= maxDx &&
+                        (next.bbox.top - cur.bbox.bottom) in -6..maxGap
+                    if (cur.quoteHeaderText.isBlank() && !stackedAboveReply) {
+                        validBubbles[i] = cur.copy(isQuoteCard = false, replyDividerY = null)
+                    } else if (cur.quoteHeaderText.isBlank() && cur.replyDividerY != null && stackedAboveReply) {
+                        validBubbles[i] = cur.copy(quoteHeaderText = "ARTIST的回覆")
+                    }
+                    if (stackedAboveReply && next!!.replyToText.isBlank()) {
+                        validBubbles[i + 1] = next.copy(replyToText = cur.ocrText)
+                    }
+                }
+                if (validBubbles.isEmpty()) continue
+
+                val res = withContext(Dispatchers.IO) {
+                    val packId = app.glossaryEngine.currentPack().id
+                    val (sid, _) = app.coordinator.resolveArtistSession(rawHeaderTitle, packId)
+                    val baseline = burstBaselineBySession.getOrPut(sid) {
+                        app.coordinator.snapshotVerifiedIds(sid)
+                    }
+                    app.coordinator.ingestBurstScreen(
+                        bubbles = validBubbles,
+                        settings = settings,
+                        rawArtistTitle = rawHeaderTitle,
+                        dateDividers = batchOcr.dateDividers,
+                        baselineVerifiedIds = baseline,
+                    )
+                }
+
+                if (res.sessionId > 0L) burstTouchedSessions.add(res.sessionId)
+                val prevCount = burstCapturedCount
+                burstCapturedCount += res.newlyAddedCount
+                val newlySynced = res.hitExistingVerifiedAnchor && !burstSyncedAlerted
+                if (newlySynced) {
+                    burstSyncedAlerted = true
+                    vibrateShort()
+                    Toast.makeText(
+                        this@TranslatorOverlayService,
+                        "✓ 已銜接上次紀錄（新增 $burstCapturedCount 則），點綠色懸浮球開始背景翻譯",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+                val remQ = (burstQueuedCount.get() - 1).coerceAtLeast(0)
+                if (burstCapturedCount != prevCount || newlySynced || res.autoHealedCount > 0 || remQ > 0) {
+                    updatePillAppearance()
+                    val status = buildString {
+                        if (res.artistName.isNotBlank() && res.artistName != "未分類") append(res.artistName).append(" · ")
+                        append("純掃描已收錄 $burstCapturedCount 則")
+                        if (remQ > 0) append("（緩衝 $remQ 幀）")
+                        if (burstSyncedAlerted) append(" · ✓已銜接上次紀錄")
+                        else if (res.autoHealedCount > 0) append(" · 自動歸位 ${res.autoHealedCount}")
+                    }
+                    _state.update {
+                        it.copy(
+                            activeArtistName = res.artistName,
+                            burstCapturedCount = burstCapturedCount,
+                            burstSyncedToExisting = burstSyncedAlerted,
+                            statusText = status,
+                        )
+                    }
+                    refreshNotification()
+                }
+            } finally {
+                if (!frame.isRecycled) frame.recycle()
+                burstQueuedCount.decrementAndGet().coerceAtLeast(0)
+            }
+        }
+    }
+
+    private fun stopBurstCaptureAndTranslate() {
+        if (!isBurstCapturing) return
+        isBurstCapturing = false
+        burstProducerJob?.cancel()
+        burstProducerJob = null
+
+        val ch = burstFrameChannel
+        val consumer = burstConsumerJob
+        burstFrameChannel = null
+        burstConsumerJob = null
+        ch?.close()
+
+        val pendingFrames = burstQueuedCount.get().coerceAtLeast(0)
+        if (pendingFrames > 0) {
+            _state.update {
+                it.copy(
+                    isBurstCapturing = false,
+                    statusText = "正在消化最後 $pendingFrames 幀緩衝畫面，隨即開始背景翻譯…",
+                )
+            }
+            refreshNotification()
+        }
+
+        burstDrainJob?.cancel()
+        burstDrainJob = serviceScope.launch {
+            if (consumer != null) {
+                val finished = withTimeoutOrNull(8_000L) { consumer.join() }
+                if (finished == null) {
+                    consumer.cancel()
+                    ch?.let {
+                        while (true) {
+                            val bmp = it.tryReceive().getOrNull() ?: break
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    }
+                }
+            }
+            burstQueuedCount.set(0)
+            val sessions = burstTouchedSessions.toList()
+            val captured = burstCapturedCount
+            burstCapturedCount = 0
+            burstSyncedAlerted = false
+            burstTouchedSessions.clear()
+            burstBaselineBySession.clear()
+
+            updatePillAppearance()
+            _state.update {
+                it.copy(
+                    isBurstCapturing = false,
+                    burstCapturedCount = 0,
+                    burstSyncedToExisting = false,
+                    statusText = if (captured > 0) "純掃描完成（收錄 $captured 則），啟動背景批次翻譯…" else "純掃描已結束",
+                )
+            }
+            refreshNotification()
+            applySettings()
+
+            if (sessions.isNotEmpty()) {
+                startBackgroundBatchTranslate(sessions)
+            }
+        }
+    }
+
+    private fun startBackgroundBatchTranslate(sessions: List<Long>) {
+        val settings = app.settingsStore.load()
+        if (settings.apiKey.isBlank()) {
+            Toast.makeText(this, "尚未設定 DEEPSEEK_API_KEY，已保存原文待稍後翻譯", Toast.LENGTH_LONG).show()
+            return
+        }
+        bgTranslateJob?.cancel()
+        bgTranslateJob = serviceScope.launch {
+            try {
+                val out = withContext(Dispatchers.IO) {
+                    app.coordinator.translateUntranslatedForSessions(sessions, settings, chunkSize = 18) { done, total, artist ->
+                        withContext(Dispatchers.Main.immediate) {
+                            bgTranslateDone = done
+                            bgTranslateTotal = total
+                            bgTranslateArtist = artist
+                            _state.update {
+                                it.copy(
+                                    bgTranslateDone = done,
+                                    bgTranslateTotal = total,
+                                    statusText = "背景批次翻譯中（$done/$total）· $artist",
+                                )
+                            }
+                            refreshNotification()
+                        }
+                    }
+                }
+                bgTranslateDone = 0
+                bgTranslateTotal = 0
+                bgTranslateArtist = ""
+                if (out.translatedCount > 0) {
+                    val msg = "背景翻譯完成（共 ${out.translatedCount} 則，API ${out.apiCalls} 次）"
+                    _state.update {
+                        it.copy(
+                            bgTranslateDone = 0,
+                            bgTranslateTotal = 0,
+                            cacheHits = it.cacheHits + out.cacheHits,
+                            apiCalls = it.apiCalls + out.apiCalls,
+                            statusText = msg,
+                        )
+                    }
+                    Toast.makeText(this@TranslatorOverlayService, msg, Toast.LENGTH_LONG).show()
+                } else {
+                    _state.update { it.copy(bgTranslateDone = 0, bgTranslateTotal = 0) }
+                }
+            } catch (e: DeepSeekApiException) {
+                bgTranslateDone = 0
+                bgTranslateTotal = 0
+                bgTranslateArtist = ""
+                _state.update { it.copy(bgTranslateDone = 0, bgTranslateTotal = 0, statusText = "背景翻譯中止：${e.message}") }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                bgTranslateDone = 0
+                bgTranslateTotal = 0
+                bgTranslateArtist = ""
+                _state.update { it.copy(bgTranslateDone = 0, bgTranslateTotal = 0, statusText = "背景翻譯失敗：${e.message?.take(50)}") }
+            } finally {
+                refreshNotification()
+            }
         }
     }
 
@@ -1344,8 +2145,8 @@ class TranslatorOverlayService : Service() {
 
     private suspend fun runAutoWatchLoop() {
         while (serviceScope.isActive) {
-            delay(260L)
-            if (isPaused || isScanning || notesVisible || replyCardVisible || isTranslatingReply) continue
+            delay(if (autoPendingScan) 100L else 220L)
+            if (!isCapturedContentVisible || isPaused || isScanning || notesVisible || replyCardVisible || quickMenuVisible || isTranslatingReply) continue
             val frame = acquireLatestBitmap() ?: continue
 
             val hintY = osHintKbTopCaptureY()
@@ -1357,13 +2158,17 @@ class TranslatorOverlayService : Service() {
                 frame.recycle()
                 handleKeyboardDetected(kb)
                 continue
-            } else if (isKeyboardOpen) {
-                frame.recycle()
-                keyboardClosedStreak++
-                if (keyboardClosedStreak >= 2) {
-                    handleKeyboardClosed()
+            } else {
+                // Visual detector confirmed no keyboard — purge any stale OS WindowInsets hint immediately
+                osImeTopScreenY = -1
+                if (isKeyboardOpen) {
+                    frame.recycle()
+                    keyboardClosedStreak++
+                    if (keyboardClosedStreak >= 2) {
+                        handleKeyboardClosed()
+                    }
+                    continue
                 }
-                continue
             }
 
             if (overlayHiddenByUser) {
@@ -1385,8 +2190,22 @@ class TranslatorOverlayService : Service() {
                 cumulativeScrollDy = (cumulativeScrollDy + stats.scrollDy).coerceIn(-400, 400)
             }
             if (stats.meanDiff >= 4.0f && stats.changedFrac >= 0.025f) {
-                // Only clear existing pills on substantial scroll so tiny jitter never flickers
-                if (stats.changedFrac >= 0.10f && (pillPool?.activeCount ?: 0) > 0) {
+                val hasPills = (pillPool?.activeCount ?: 0) > 0
+                val maxTrackDy = (captureH * 0.18f).toInt().coerceAtLeast(36)
+                if (hasPills && stats.scrollDy != 0 && abs(stats.scrollDy) in 2..maxTrackDy && stats.changedFrac < 0.35f) {
+                    // Smoothly shift existing pills to follow small/medium scrolls instead of flashing blank!
+                    val sy = screenH.toFloat() / max(1, captureH)
+                    val dyScreen = (stats.scrollDy * sy).roundToInt()
+                    val roiTopPx = (lastRoi.top * sy).roundToInt().coerceIn(0, screenH)
+                    val roiBotPx = (lastRoi.bottom * sy).roundToInt().coerceIn(roiTopPx + 1, screenH)
+                    pillPool?.shiftAllBy(dyScreen, roiTopPx, roiBotPx)
+                    lastPlaced = lastPlaced.map { pb ->
+                        val r = pb.drawRect
+                        pb.copy(drawRect = BoxRect(r.x, r.y + stats.scrollDy, r.w, r.h))
+                    }
+                    lastDetectedSig = emptyList()
+                } else if (stats.changedFrac >= 0.16f && hasPills) {
+                    // Large jump / page switch — clear pills cleanly until scroll settles
                     pillPool?.clearAll()
                     lastPlaced = emptyList()
                     lastDetectedSig = emptyList()
@@ -1395,7 +2214,7 @@ class TranslatorOverlayService : Service() {
                 lastAutoChangeMs = now
                 autoPendingScan = true
             }
-            if (autoPendingScan && !isScanning && !isKeyboardOpen && (now - lastAutoChangeMs) >= 420L) {
+            if (autoPendingScan && !isScanning && !isKeyboardOpen && (now - lastAutoChangeMs) >= 380L) {
                 autoPendingScan = false
                 val dir = when {
                     cumulativeScrollDy >= 6 -> ScrollDirection.OLDER
@@ -1583,10 +2402,7 @@ class TranslatorOverlayService : Service() {
                     withContext(Dispatchers.Main.immediate) {
                         if (isPaused || isKeyboardOpen || replyCardVisible) return@withContext
                         lastPlaced = placed
-                        if (settings.displayMode != OverlayDisplayMode.NOTES_ONLY) {
-                            pillPool?.render(placed, det.chatRoi, screenW, screenH, captureW, captureH)
-                        }
-                        if (notesVisible) renderNotesList()
+                        pillPool?.render(placed, det.chatRoi, screenW, screenH, captureW, captureH)
                     }
                     return placed
                 }
@@ -1609,13 +2425,6 @@ class TranslatorOverlayService : Service() {
                 lastScreenContext = validBubbles.map { ContextTurn(it.ocrText, it.replyToText) }
                 lastDetectedSig = detSig
                 lastSettingsFp = settingsFp
-
-                if (settings.displayMode == OverlayDisplayMode.NOTES_ONLY) {
-                    pillPool?.clearAll()
-                    setNotesVisible(true)
-                } else if (settings.displayMode == OverlayDisplayMode.HYBRID) {
-                    setNotesVisible(true)
-                }
 
                 val routeLabel = outcome.route?.let {
                     val eff = it.reasoningEffort?.takeIf { e -> e != "none" }?.let { e -> " ($e)" }.orEmpty()
@@ -1742,19 +2551,29 @@ class TranslatorOverlayService : Service() {
             this, 2, Intent(this, TranslatorOverlayService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val toggleBurstIntent = PendingIntent.getService(
+            this, 4, Intent(this, TranslatorOverlayService::class.java).apply { action = ACTION_TOGGLE_BURST },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val stopIntent = PendingIntent.getService(
             this, 1, Intent(this, TranslatorOverlayService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val title = when {
+            isPaused && bgTranslateTotal > 0 -> "ContextLens 背景翻譯中（$bgTranslateDone/$bgTranslateTotal）"
             isPaused -> "ContextLens 已暫停"
+            isBurstCapturing && burstSyncedAlerted -> "ContextLens 純掃描已銜接（+$burstCapturedCount 則）"
+            isBurstCapturing -> "ContextLens 純掃描記錄中（+$burstCapturedCount 則）"
+            bgTranslateTotal > 0 -> "ContextLens 背景翻譯中（$bgTranslateDone/$bgTranslateTotal）"
             isKeyboardOpen -> "ContextLens 暫停翻譯（鍵盤開啟中）"
             else -> "ContextLens 自動翻譯中"
         }
         val text = when {
-            isPaused -> "已隱藏懸浮球與覆蓋層，點「開啟」免重授權恢復"
-            isKeyboardOpen -> "點懸浮球「韓」可依上下文將輸入翻成韓文"
-            else -> "僅本機記憶體 OCR，只傳送純文字（不含語音與圖片）"
+            isBurstCapturing -> "僅本機離線 OCR（不打 API），滑完點「完成掃描」開始背景批次翻譯"
+            bgTranslateTotal > 0 -> "正在背景大包裝翻譯「$bgTranslateArtist」，可切去其他 App 或鎖屏"
+            isPaused -> "已隱藏譯文覆蓋層，點懸浮球或「開啟」免重授權恢復"
+            isKeyboardOpen -> "點懸浮球「韓」一鍵翻成親切韓文並自動複製"
+            else -> "僅本機記憶體 OCR，只傳送純文字（點懸浮球可開功能表）"
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_edit)
@@ -1765,10 +2584,10 @@ class TranslatorOverlayService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setOngoing(true)
-            .setSilent(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
             .addAction(0, if (isPaused) "開啟" else "暫停", togglePauseIntent)
+            .addAction(0, if (isBurstCapturing) "完成掃描" else "純掃描", toggleBurstIntent)
             .addAction(0, "結束", stopIntent)
             .build()
     }
@@ -1778,26 +2597,46 @@ class TranslatorOverlayService : Service() {
 
     override fun onDestroy() {
         autoLoopJob?.cancel()
+        abortBurstPipeline()
+        bgTranslateJob?.cancel()
         scanJob?.cancel()
         replyJob?.cancel()
+        replyToastDismissJob?.cancel()
         serviceScope.cancel()
         recycleInputBarCrop()
         pillPool?.destroy()
         pillPool = null
         imeProbeView?.let { runCatching { windowManager.removeView(it) } }
         bubbleView?.let { runCatching { windowManager.removeView(it) } }
+        quickMenuView?.let { runCatching { windowManager.removeView(it) } }
+        replyToastView?.let { runCatching { windowManager.removeView(it) } }
         notesView?.let { runCatching { windowManager.removeView(it) } }
         replyCardView?.let { runCatching { windowManager.removeView(it) } }
         imeProbeView = null
         bubbleView = null
         bubbleBg = null
+        quickMenuView = null
+        quickMenuParams = null
+        replyToastView = null
+        replyToastParams = null
         notesView = null
         replyCardView = null
         replyCardParams = null
         ocrEngine.close()
         teardownProjection()
         _state.update {
-            it.copy(isRunning = false, isPaused = false, isKeyboardOpen = false, activeArtistName = "", placedBubbles = emptyList())
+            it.copy(
+                isRunning = false,
+                isPaused = false,
+                isKeyboardOpen = false,
+                isBurstCapturing = false,
+                burstCapturedCount = 0,
+                burstSyncedToExisting = false,
+                bgTranslateDone = 0,
+                bgTranslateTotal = 0,
+                activeArtistName = "",
+                placedBubbles = emptyList(),
+            )
         }
         super.onDestroy()
     }
@@ -1806,6 +2645,7 @@ class TranslatorOverlayService : Service() {
         const val ACTION_START = "com.contextlens.translator.START"
         const val ACTION_STOP = "com.contextlens.translator.STOP"
         const val ACTION_TOGGLE_PAUSE = "com.contextlens.translator.TOGGLE_PAUSE"
+        const val ACTION_TOGGLE_BURST = "com.contextlens.translator.TOGGLE_BURST"
         const val ACTION_RESCAN = "com.contextlens.translator.RESCAN"
         const val ACTION_RELOAD_SETTINGS = "com.contextlens.translator.RELOAD"
         const val EXTRA_RESULT_CODE = "result_code"
@@ -1813,8 +2653,16 @@ class TranslatorOverlayService : Service() {
         private const val LEGACY_CHANNEL_ID = "contextlens_projection"
         private const val CHANNEL_ID = "contextlens_controls_v2"
         private const val NOTIF_ID = 4201
-        private val COLOR_PILL_TRANSLATE = Color.argb(235, 42, 148, 209)
-        private val COLOR_PILL_REPLY = Color.argb(242, 124, 92, 255)
+        private val COLOR_PILL_TRANSLATE_START = Color.argb(226, 40, 120, 240)
+        private val COLOR_PILL_TRANSLATE_END = Color.argb(226, 79, 70, 229)
+        private val COLOR_PILL_PAUSED_START = Color.argb(192, 92, 96, 108)
+        private val COLOR_PILL_PAUSED_END = Color.argb(192, 64, 68, 78)
+        private val COLOR_PILL_REPLY_START = Color.argb(236, 124, 92, 255)
+        private val COLOR_PILL_REPLY_END = Color.argb(236, 168, 85, 247)
+        private val COLOR_PILL_BURST_START = Color.argb(236, 16, 185, 129)
+        private val COLOR_PILL_BURST_END = Color.argb(236, 5, 150, 105)
+        private val COLOR_PILL_BURST_SYNCED_START = Color.argb(242, 20, 184, 166)
+        private val COLOR_PILL_BURST_SYNCED_END = Color.argb(242, 13, 148, 136)
 
         private val _state = MutableStateFlow(OverlaySnapshot())
         val state: StateFlow<OverlaySnapshot> = _state.asStateFlow()
@@ -2006,6 +2854,28 @@ private class BubbleWindowPool(
             if (slot.active) {
                 slot.params.alpha = a
                 slot.view.alpha = a
+                runCatching { windowManager.updateViewLayout(slot.view, slot.params) }
+            }
+        }
+    }
+
+    fun shiftAllBy(dyScreenPx: Int, roiTopPx: Int, roiBotPx: Int) {
+        if (dyScreenPx == 0) return
+        for (slot in slots) {
+            if (!slot.active) continue
+            slot.expectedY += dyScreenPx
+            slot.params.y = slot.expectedY + calibratedOffsetY
+            slot.renderSig = "" // force exact resnap after scrolling stops
+            val pillTop = slot.expectedY
+            val pillBot = slot.expectedY + slot.params.height
+            if (pillBot <= roiTopPx || pillTop >= roiBotPx) {
+                if (slot.view.visibility != View.GONE) {
+                    slot.view.visibility = View.GONE
+                }
+            } else {
+                if (slot.view.visibility != View.VISIBLE) {
+                    slot.view.visibility = View.VISIBLE
+                }
                 runCatching { windowManager.updateViewLayout(slot.view, slot.params) }
             }
         }

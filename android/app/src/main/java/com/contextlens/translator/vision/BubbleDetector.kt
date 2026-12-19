@@ -183,21 +183,6 @@ object BubbleDetector {
             return null
         }
 
-        // 0. If OS WindowInsets reported an active IME height, trust it and locate input bar above it
-        if (hintKeyboardTopY != null && hintKeyboardTopY in (origH * 0.35f).toInt()..(origH * 0.82f).toInt()) {
-            val ky = (hintKeyboardTopY * scale).roundToInt()
-            val bar = findBrightBarIn(max((sh * 0.28f).toInt(), ky - 4), min((sh * 0.82f).toInt(), ky + 4))
-            if (bar != null) return KeyboardState(true, bar.bottom, bar)
-            val barH = (origH * 0.062f).roundToInt()
-            val fallback = BoxRect.fromLtrb(
-                (origW * 0.045f).roundToInt(),
-                max(0, hintKeyboardTopY - barH),
-                (origW * 0.77f).roundToInt(),
-                hintKeyboardTopY,
-            )
-            return KeyboardState(true, hintKeyboardTopY, fallback)
-        }
-
         fun histogramPercentile(hist: IntArray, total: Int, p: Float): Int {
             val target = (total * p).toInt().coerceIn(0, max(0, total - 1))
             var acc = 0
@@ -347,6 +332,26 @@ object BubbleDetector {
         }
 
         val kbBot = (sh * 0.91f).toInt()
+
+        // 0. If OS WindowInsets reported an active IME height, corroborate it visually so a stale
+        //    non-focusable overlay inset (common on Android 15 / One UI 7 after closing IME) never deadlocks!
+        if (hintKeyboardTopY != null && hintKeyboardTopY in (origH * 0.35f).toInt()..(origH * 0.82f).toInt()) {
+            val ky = (hintKeyboardTopY * scale).roundToInt().coerceIn((sh * 0.35f).toInt(), kbBot - 1)
+            val hintSc = scoreKeyboardCore(ky, kbBot)
+            val bar = findBrightBarIn(max((sh * 0.28f).toInt(), ky - 4), min((sh * 0.82f).toInt(), ky + 4))
+            if (hintSc >= 0.50f) {
+                if (bar != null) return KeyboardState(true, bar.bottom, bar)
+                val barH = (origH * 0.062f).roundToInt()
+                val fallback = BoxRect.fromLtrb(
+                    (origW * 0.045f).roundToInt(),
+                    max(0, hintKeyboardTopY - barH),
+                    (origW * 0.77f).roundToInt(),
+                    hintKeyboardTopY,
+                )
+                return KeyboardState(true, hintKeyboardTopY, fallback)
+            }
+        }
+
         var bestSc = 0f
         var bestAnchor = -1
         for (frac in floatArrayOf(0.68f, 0.64f, 0.60f, 0.56f, 0.52f)) {
