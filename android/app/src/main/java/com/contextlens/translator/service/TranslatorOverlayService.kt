@@ -2068,64 +2068,7 @@ class TranslatorOverlayService : Service() {
     }
 
     private fun startBackgroundBatchTranslate(sessions: List<Long>) {
-        val settings = app.settingsStore.load()
-        if (settings.apiKey.isBlank()) {
-            Toast.makeText(this, "尚未設定 DEEPSEEK_API_KEY，已保存原文待稍後翻譯", Toast.LENGTH_LONG).show()
-            return
-        }
-        bgTranslateJob?.cancel()
-        bgTranslateJob = serviceScope.launch {
-            try {
-                val out = withContext(Dispatchers.IO) {
-                    app.coordinator.translateUntranslatedForSessions(sessions, settings, chunkSize = 18) { done, total, artist ->
-                        withContext(Dispatchers.Main.immediate) {
-                            bgTranslateDone = done
-                            bgTranslateTotal = total
-                            bgTranslateArtist = artist
-                            _state.update {
-                                it.copy(
-                                    bgTranslateDone = done,
-                                    bgTranslateTotal = total,
-                                    statusText = "背景批次翻譯中（$done/$total）· $artist",
-                                )
-                            }
-                            refreshNotification()
-                        }
-                    }
-                }
-                bgTranslateDone = 0
-                bgTranslateTotal = 0
-                bgTranslateArtist = ""
-                if (out.translatedCount > 0) {
-                    val msg = "背景翻譯完成（共 ${out.translatedCount} 則，API ${out.apiCalls} 次）"
-                    _state.update {
-                        it.copy(
-                            bgTranslateDone = 0,
-                            bgTranslateTotal = 0,
-                            cacheHits = it.cacheHits + out.cacheHits,
-                            apiCalls = it.apiCalls + out.apiCalls,
-                            statusText = msg,
-                        )
-                    }
-                    Toast.makeText(this@TranslatorOverlayService, msg, Toast.LENGTH_LONG).show()
-                } else {
-                    _state.update { it.copy(bgTranslateDone = 0, bgTranslateTotal = 0) }
-                }
-            } catch (e: DeepSeekApiException) {
-                bgTranslateDone = 0
-                bgTranslateTotal = 0
-                bgTranslateArtist = ""
-                _state.update { it.copy(bgTranslateDone = 0, bgTranslateTotal = 0, statusText = "背景翻譯中止：${e.message}") }
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                bgTranslateDone = 0
-                bgTranslateTotal = 0
-                bgTranslateArtist = ""
-                _state.update { it.copy(bgTranslateDone = 0, bgTranslateTotal = 0, statusText = "背景翻譯失敗：${e.message?.take(50)}") }
-            } finally {
-                refreshNotification()
-            }
-        }
+        app.startBackgroundBatchTranslate(sessions)
     }
 
     private fun floatingButtonCaptureRect(): BoxRect? {
@@ -2598,7 +2541,6 @@ class TranslatorOverlayService : Service() {
     override fun onDestroy() {
         autoLoopJob?.cancel()
         abortBurstPipeline()
-        bgTranslateJob?.cancel()
         scanJob?.cancel()
         replyJob?.cancel()
         replyToastDismissJob?.cancel()
@@ -2666,6 +2608,38 @@ class TranslatorOverlayService : Service() {
 
         private val _state = MutableStateFlow(OverlaySnapshot())
         val state: StateFlow<OverlaySnapshot> = _state.asStateFlow()
+
+        fun reportBgTranslateProgress(done: Int, total: Int, artist: String) {
+            _state.update {
+                it.copy(
+                    bgTranslateDone = done,
+                    bgTranslateTotal = total,
+                    statusText = "背景批次翻譯中（$done/$total）· $artist",
+                )
+            }
+        }
+
+        fun reportBgTranslateDone(cacheHits: Int, apiCalls: Int, message: String?) {
+            _state.update {
+                it.copy(
+                    bgTranslateDone = 0,
+                    bgTranslateTotal = 0,
+                    cacheHits = it.cacheHits + cacheHits,
+                    apiCalls = it.apiCalls + apiCalls,
+                    statusText = message ?: it.statusText,
+                )
+            }
+        }
+
+        fun reportBgTranslateError(message: String) {
+            _state.update {
+                it.copy(
+                    bgTranslateDone = 0,
+                    bgTranslateTotal = 0,
+                    statusText = message,
+                )
+            }
+        }
     }
 }
 

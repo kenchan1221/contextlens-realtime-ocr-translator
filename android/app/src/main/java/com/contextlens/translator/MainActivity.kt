@@ -1375,6 +1375,14 @@ private fun ArtistRoomDetail(
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
+                        text = { Text("補翻未譯訊息") },
+                        onClick = {
+                            menuOpen = false
+                            app.startBackgroundBatchTranslate(listOf(room.id))
+                            Toast.makeText(ctx, "已啟動背景補翻，可自由切到其他頁面", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("匯出 JSON 檔") },
                         onClick = {
                             menuOpen = false

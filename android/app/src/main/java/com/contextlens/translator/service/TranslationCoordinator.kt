@@ -415,6 +415,10 @@ class TranslationCoordinator(
 
                 for ((m, keyHash, req) in pendingReq) {
                     val tr = byId[req.id] ?: continue
+                    val isUntranslatedEcho = tr.translation.trim() == req.originalText.trim() &&
+                        tr.translation.any { it in '\uAC00'..'\uD7A3' } &&
+                        tr.toneNote.contains("未完成")
+                    if (isUntranslatedEcho) continue
                     val notesJson = json.encodeToString(tr.slangNotes)
                     db.messageDao().updateTranslation(
                         id = m.id,
@@ -426,7 +430,9 @@ class TranslationCoordinator(
                         latencyMs = tr.latencyMs,
                         fromCache = false,
                     )
-                    if (settings.enableHashCache) {
+                    val shouldCache = settings.enableHashCache &&
+                        !(tr.translation.trim() == req.originalText.trim() && tr.translation.any { it in '\uAC00'..'\uD7A3' })
+                    if (shouldCache) {
                         db.cacheDao().upsert(
                             TranslationCacheEntity(
                                 keyHash = keyHash,
