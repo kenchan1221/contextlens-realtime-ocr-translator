@@ -145,13 +145,13 @@ object TimelineOrderer {
         }
 
         // 3. Propagate verified status & date along contiguous same-day neighbors
-        //    (NEVER cross a date divider or an unmarked >= 60 min day-boundary wrap!)
+        //    (NEVER cross a date divider or an unmarked late-night -> next-day wrap!)
         for (i in 1 until screen.size) {
             if (isVerified[i] || !isVerified[i - 1]) continue
             if (hasDividerBetween(i - 1, i)) continue
             val pt = sTime[i - 1]
             val ct = sTime[i]
-            if (pt >= 0 && ct >= 0 && pt - ct >= 60) continue // unmarked midnight wrap (e.g. 23:55 -> 00:05)
+            if (pt >= 0 && ct >= 0 && isLikelyMidnightWrap(pt, ct)) continue
             isVerified[i] = true
             sDate[i] = sDate[i - 1]
             sConfirmed[i] = sConfirmed[i - 1]
@@ -161,7 +161,7 @@ object TimelineOrderer {
             if (hasDividerBetween(i, i + 1)) continue
             val nt = sTime[i + 1]
             val ct = sTime[i]
-            if (nt >= 0 && ct >= 0 && ct - nt >= 60) continue // unmarked midnight wrap (e.g. 23:55 -> 14:00)
+            if (nt >= 0 && ct >= 0 && isLikelyMidnightWrap(ct, nt)) continue
             isVerified[i] = true
             sDate[i] = sDate[i + 1]
             sConfirmed[i] = sConfirmed[i + 1]
@@ -200,12 +200,12 @@ object TimelineOrderer {
         if (promotedBatchIds.isNotEmpty()) {
             for (i in 1 until screen.size) {
                 if (isVerified[i] || !isVerified[i - 1] || hasDividerBetween(i - 1, i)) continue
-                if (sTime[i - 1] >= 0 && sTime[i] >= 0 && sTime[i - 1] - sTime[i] >= 60) continue
+                if (sTime[i - 1] >= 0 && sTime[i] >= 0 && isLikelyMidnightWrap(sTime[i - 1], sTime[i])) continue
                 isVerified[i] = true; sDate[i] = sDate[i - 1]; sConfirmed[i] = true
             }
             for (i in screen.size - 2 downTo 0) {
                 if (isVerified[i] || !isVerified[i + 1] || hasDividerBetween(i, i + 1)) continue
-                if (sTime[i] >= 0 && sTime[i + 1] >= 0 && sTime[i] - sTime[i + 1] >= 60) continue
+                if (sTime[i] >= 0 && sTime[i + 1] >= 0 && isLikelyMidnightWrap(sTime[i], sTime[i + 1])) continue
                 isVerified[i] = true; sDate[i] = sDate[i + 1]; sConfirmed[i] = true
             }
         }
@@ -624,17 +624,26 @@ object TimelineOrderer {
         }
         chain.reverse()
 
-        // Guard against an isolated single repetitive short word (e.g. "웅") anchoring onto an unrelated day
+        // Guard against an isolated single repetitive short word (e.g. "웅") anchoring onto an unrelated old day,
+        // while still allowing a short sign-off at the live tail of verified history (e.g. morning "ㅂㅂ" -> afternoon msgs).
         if (chain.size == 1 && (!allowShortSingleIfSmall || existing.size > 12)) {
             val (si, ei) = chain[0]
             val s = screen[si]
             val e = existing[ei]
             val isShort = s.normalizedText.length < 6 && s.replyToText.isEmpty()
             val timeMatches = s.sentTimeMin != null && s.sentTimeMin == e.sentTimeMin
-            if (isShort && !timeMatches) return emptyList()
+            val isLiveTail = ei >= existing.size - 3 && si <= 2 && si < screen.lastIndex
+            if (isShort && !timeMatches && !isLiveTail) return emptyList()
         }
         return chain
     }
+
+    /**
+     * Returns true only for a genuine unmarked late-night -> next-day wrap (e.g. 23:55 -> 00:05 or 23:59 -> 14:00),
+     * preventing daytime 1-digit OCR timestamp misreads (e.g. 14:28 -> 04:29 or 11:16 -> 01:16) from severing same-day inheritance.
+     */
+    private fun isLikelyMidnightWrap(upperTimeMin: Int, lowerTimeMin: Int): Boolean =
+        upperTimeMin >= 20 * 60 && lowerTimeMin <= 18 * 60 && (upperTimeMin - lowerTimeMin) >= 60
 
     /** Extracts a punctuation/space/noise-free Korean+digit core for fuzzy OCR anchor matching. */
     internal fun hangulCore(text: String): String {

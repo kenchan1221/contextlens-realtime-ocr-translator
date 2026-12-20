@@ -293,4 +293,43 @@ class ArtistAndTimelineTest {
         assertEquals(1, plan.pendingInserted.size)
         assertEquals(2, plan.pendingInserted[0].screenIndex)
     }
+
+    @Test
+    fun morningShortSignOffAnchorsAfternoonMessagesOnSameDay() {
+        // 15 morning verified messages on 2026-12-20 ending with short sign-off "ㅂㅂ"
+        val verified = (1..14).map { idx ->
+            ex(idx.toLong(), "아침 메시지 번호 $idx", idx * 1000.0, "2026-12-20", true, 9 * 60 + idx)
+        } + ex(15L, "ㅂㅂ", 15_000.0, "2026-12-20", true, 9 * 60 + 20)
+
+        // Afternoon screen: top shows only morning's short "ㅂㅂ" (without OCR timestamp), below are 3 new afternoon messages
+        val afternoonScreen = listOf(
+            sc(0, "ㅂㅂ", 180, null),
+            sc(1, "오후에 다시 왔어!", 320, 15 * 60 + 10),
+            sc(2, "점심 맛있게 먹었어?", 460, 15 * 60 + 11),
+            sc(3, "난 방금 연습 끝남", 600, 15 * 60 + 12),
+        )
+        val plan = TimelineOrderer.planStrict(verified, emptyMap(), afternoonScreen, emptyList(), nextNewBatchId = 888L)
+        assertEquals(1, plan.verifiedMatched.size)
+        assertEquals(3, plan.verifiedInserted.size)
+        assertTrue(plan.verifiedInserted.all { it.sentDate == "2026-12-20" && it.dateConfirmed })
+        assertNull(plan.targetPendingBatchId)
+        assertTrue(plan.pendingInserted.isEmpty())
+    }
+
+    @Test
+    fun daytimeOcrTimestampMisreadDoesNotBreakSameDayInheritance() {
+        val verified = listOf(
+            ex(1L, "보컬실에 있었는데", 1000.0, "2026-12-20", true, 14 * 60 + 28),
+        )
+        // Middle message has 1-digit OCR timestamp misread ("04:29" instead of "14:29")
+        val screen = listOf(
+            sc(0, "보컬실에 있었는데", 200, 14 * 60 + 28),
+            sc(1, "갑자기 부르셔서 같이했어", 360, 4 * 60 + 29),
+            sc(2, "등만 나왔다", 520, 14 * 60 + 30),
+        )
+        val plan = TimelineOrderer.planStrict(verified, emptyMap(), screen, emptyList(), nextNewBatchId = 777L)
+        assertEquals(2, plan.verifiedInserted.size)
+        assertTrue(plan.verifiedInserted.all { it.sentDate == "2026-12-20" && it.dateConfirmed })
+        assertNull(plan.targetPendingBatchId)
+    }
 }
