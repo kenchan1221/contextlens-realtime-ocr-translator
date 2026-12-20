@@ -296,6 +296,7 @@ object TimelineOrderer {
     /**
      * Computes exact contiguous insertion index inside `verified` (0..verified.size) when promoting
      * a batch with an explicit confirmed `targetDate` ("YYYY-MM-DD").
+     * Uses robust median time + effective neighbor time across null gaps so bursts are never split.
      */
     fun findDateInsertionIndex(
         verified: List<ExistingTimelineNode>,
@@ -303,18 +304,133 @@ object TimelineOrderer {
         batchTimes: List<Int?>,
     ): Int {
         val td = runCatching { LocalDate.parse(targetDate) }.getOrNull() ?: return verified.size
-        val validTimes = batchTimes.filterNotNull()
-        val batchMidMin = if (validTimes.isNotEmpty()) (validTimes.first() + validTimes.last()) / 2 else null
+        val batchMedMin = robustMedianTime(batchTimes)
+        val effTimes = computeEffectiveTimes(verified)
 
         for (i in verified.indices) {
             val e = verified[i]
             val ed = e.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: continue
             if (ed.isAfter(td)) return i
-            if (ed.isEqual(td) && batchMidMin != null && e.sentTimeMin != null && e.sentTimeMin > batchMidMin) {
+            val et = effTimes[i]
+            if (ed.isEqual(td) && batchMedMin != null && et != null && et > batchMedMin) {
                 return i
             }
         }
         return verified.size
+    }
+
+    /**
+     * Enforces strict chronological order `(sentDate ASC, clusterMedianTime ASC)` across all verified
+     * messages while preserving exact bubble-to-bubble screen order within each contiguous burst.
+     *
+     * Splits verified messages into contiguous same-date bursts (breaking a burst when timestamps
+     * jump backwards by >= 30 min without being a 1-digit OCR misread, or jump forwards by >= 60 min),
+     * computes each burst's robust median timestamp, and stable-sorts bursts chronologically.
+     */
+    fun sortVerifiedChronologically(verified: List<ExistingTimelineNode>): List<Long> {
+        if (verified.size < 2) return verified.map { it.id }
+
+        data class Burst(
+            val date: LocalDate?,
+            val medianTime: Int?,
+            val originalOrder: Int,
+            val nodes: MutableList<ExistingTimelineNode>,
+        )
+
+        val bursts = mutableListOf<Burst>()
+        var curNodes = mutableListOf<ExistingTimelineNode>()
+        var curDate: LocalDate? = null
+        var lastGoodTime: Int? = null
+
+        fun flushBurst() {
+            if (curNodes.isEmpty()) return
+            bursts.add(
+                Burst(
+                    date = curDate,
+                    medianTime = robustMedianTime(curNodes.map { it.sentTimeMin }),
+                    originalOrder = bursts.size,
+                    nodes = curNodes,
+                )
+            )
+            curNodes = mutableListOf()
+            lastGoodTime = null
+        }
+
+        for (idx in verified.indices) {
+            val m = verified[idx]
+            val md = m.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            if (curNodes.isEmpty()) {
+                curDate = md
+                curNodes.add(m)
+                if (m.sentTimeMin != null) lastGoodTime = m.sentTimeMin
+                continue
+            }
+            val dateChanged = md != curDate
+            val mt = m.sentTimeMin
+            val prevT = lastGoodTime
+            var timeBreak = false
+            if (!dateChanged && mt != null && prevT != null) {
+                val isOcrHourTypo = isLikelyOcrHourDigitTypo(prevT, mt)
+                if (!isOcrHourTypo) {
+                    if (prevT - mt >= 30) {
+                        // Timestamps went backwards (e.g. 21:58 -> 02:13) -> separate burst!
+                        timeBreak = true
+                    } else if (mt - prevT >= 60) {
+                        // Distinct later time-of-day burst (e.g. 09:00 -> 14:30)
+                        timeBreak = true
+                    }
+                }
+            }
+            if (dateChanged || timeBreak) {
+                flushBurst()
+                curDate = md
+            }
+            curNodes.add(m)
+            if (mt != null && (lastGoodTime == null || !isLikelyOcrHourDigitTypo(lastGoodTime!!, mt))) {
+                lastGoodTime = mt
+            }
+        }
+        flushBurst()
+
+        if (bursts.size <= 1) return verified.map { it.id }
+
+        bursts.sortWith(
+            compareBy<Burst>(
+                { it.date ?: LocalDate.MAX },
+                { it.medianTime ?: Int.MAX_VALUE },
+                { it.originalOrder },
+            )
+        )
+        return bursts.flatMap { b -> b.nodes.map { it.id } }
+    }
+
+    internal fun robustMedianTime(times: List<Int?>): Int? {
+        val valid = times.filterNotNull().sorted()
+        if (valid.isEmpty()) return null
+        return valid[valid.size / 2]
+    }
+
+    private fun computeEffectiveTimes(nodes: List<ExistingTimelineNode>): Array<Int?> {
+        val eff = Array<Int?>(nodes.size) { nodes[it].sentTimeMin }
+        // Forward fill across null timestamps within the same date
+        for (i in 1 until nodes.size) {
+            if (eff[i] == null && nodes[i].sentDate == nodes[i - 1].sentDate) {
+                eff[i] = eff[i - 1]
+            }
+        }
+        // Backward fill leading nulls within the same date (e.g. [null, 09:00] -> [09:00, 09:00])
+        for (i in nodes.size - 2 downTo 0) {
+            if (eff[i] == null && nodes[i].sentDate == nodes[i + 1].sentDate) {
+                eff[i] = eff[i + 1]
+            }
+        }
+        return eff
+    }
+
+    /** True if two timestamps differ by exactly ±10 hours with nearly identical minutes (e.g. OCR `14:29` -> `04:29`). */
+    private fun isLikelyOcrHourDigitTypo(t1: Int, t2: Int): Boolean {
+        val diff = abs(t1 - t2)
+        return diff in 598..602 || diff in 1198..1202
     }
 
     data class BatchPromotionResult(
@@ -549,7 +665,10 @@ object TimelineOrderer {
                     }
                     val st = s.sentTimeMin
                     val et = e.sentTimeMin
-                    if (isShort && st != null && et != null && st != et) continue
+                    if (st != null && et != null) {
+                        if (isShort && st != et) continue
+                        if (abs(st - et) > 30 && !isLikelyOcrHourDigitTypo(st, et)) continue
+                    }
                     var score = if (isShort) 1.5 else 3.0
                     if (st != null && et != null) {
                         if (st == et) score += 3.5
@@ -578,6 +697,9 @@ object TimelineOrderer {
                         }
                         val st = s.sentTimeMin
                         val et = e.sentTimeMin
+                        if (st != null && et != null && abs(st - et) > 30 && !isLikelyOcrHourDigitTypo(st, et)) {
+                            continue
+                        }
                         var score = 2.6 * sim
                         if (st != null && et != null) {
                             if (st == et) score += 3.5

@@ -93,7 +93,7 @@ interface MessageDao {
 
     @Query(
         "SELECT * FROM messages WHERE sessionId = :sessionId AND pendingBatchId IS NULL " +
-            "ORDER BY orderRank ASC, id ASC"
+            "ORDER BY COALESCE(sentDate, '9999-99-99') ASC, orderRank ASC, id ASC"
     )
     suspend fun allVerifiedAsc(sessionId: Long): List<MessageEntity>
 
@@ -123,15 +123,15 @@ interface MessageDao {
         """
         SELECT * FROM (
             SELECT * FROM messages WHERE sessionId = :sessionId AND pendingBatchId IS NULL
-            ORDER BY orderRank DESC, id DESC LIMIT :limit
-        ) ORDER BY orderRank ASC, id ASC
+            ORDER BY COALESCE(sentDate, '9999-99-99') DESC, orderRank DESC, id DESC LIMIT :limit
+        ) ORDER BY COALESCE(sentDate, '9999-99-99') ASC, orderRank ASC, id ASC
         """
     )
     fun observeSessionMessagesAsc(sessionId: Long, limit: Int = 500): Flow<List<MessageEntity>>
 
     @Query(
         "SELECT * FROM messages WHERE sessionId = :sessionId AND pendingBatchId IS NULL " +
-            "ORDER BY orderRank DESC, id DESC LIMIT :limit"
+            "ORDER BY COALESCE(sentDate, '9999-99-99') DESC, orderRank DESC, id DESC LIMIT :limit"
     )
     fun observeSessionMessagesDesc(sessionId: Long, limit: Int = 500): Flow<List<MessageEntity>>
 

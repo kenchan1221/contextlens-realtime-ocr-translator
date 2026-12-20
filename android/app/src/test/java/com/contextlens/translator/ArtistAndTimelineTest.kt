@@ -358,4 +358,34 @@ class ArtistAndTimelineTest {
         val dups = TimelineOrderer.findDuplicateMessageIds(nodes)
         assertTrue(dups.isEmpty())
     }
+
+    @Test
+    fun sortVerifiedChronologicallyFixesOutOfOrderBurstsAndPreservesNullGaps() {
+        val messy = listOf(
+            // Late night burst placed first by mistake
+            ex(1L, "밤 인사", 1000.0, "2026-12-16", true, 21 * 60 + 58),
+            // 02:13 burst with trailing null-timestamp bubble
+            ex(2L, "새벽 첫 마디", 2000.0, "2026-12-16", true, 2 * 60 + 13),
+            ex(3L, "새벽 둘째 마디", 3000.0, "2026-12-16", true, null),
+            // 14:28 burst containing a 1-digit OCR typo (04:29 instead of 14:29) -> must stay together at 14:28!
+            ex(4L, "오후 첫 마디", 4000.0, "2026-12-16", true, 14 * 60 + 28),
+            ex(5L, "오후 둘째 마디", 5000.0, "2026-12-16", true, 4 * 60 + 29),
+            ex(6L, "오후 셋째 마디", 6000.0, "2026-12-16", true, 14 * 60 + 30),
+            // Out-of-order later dates
+            ex(7L, "18일 메시지", 7000.0, "2026-12-18", true, 10 * 60),
+            ex(8L, "17일 메시지", 8000.0, "2026-12-17", true, 23 * 60),
+        )
+        val sorted = TimelineOrderer.sortVerifiedChronologically(messy)
+        assertEquals(listOf(2L, 3L, 4L, 5L, 6L, 1L, 8L, 7L), sorted)
+    }
+
+    @Test
+    fun findDateInsertionIndexDoesNotSplitBurstWithLeadingNullTimestamps() {
+        val verified = listOf(
+            ex(1L, "아홉시 첫 문장", 1000.0, "2026-12-20", true, null),
+            ex(2L, "아홉시 둘째 문장", 2000.0, "2026-12-20", true, 9 * 60),
+        )
+        val idx = TimelineOrderer.findDateInsertionIndex(verified, "2026-12-20", listOf(8 * 60))
+        assertEquals(0, idx)
+    }
 }

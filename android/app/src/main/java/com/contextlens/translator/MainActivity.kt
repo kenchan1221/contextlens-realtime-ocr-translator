@@ -1383,12 +1383,12 @@ private fun ArtistRoomDetail(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("清理重複訊息") },
+                        text = { Text("清理重複並重排時間") },
                         onClick = {
                             menuOpen = false
                             scope.launch {
                                 val removed = app.coordinator.deduplicateSession(room.id)
-                                val msg = if (removed > 0) "已自動刪除 $removed 則重複訊息" else "沒有發現重複訊息"
+                                val msg = if (removed > 0) "已刪除 $removed 則重複訊息並重新按時間排序" else "已按時間重新排序（無重複訊息）"
                                 Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
                             }
                         },

@@ -1085,10 +1085,11 @@ class TranslationCoordinator(
         PersistStats(plan.verifiedInserted.size, plan.pendingInserted.size, healedTotal, hitBaseline)
     }
 
-    /** Public 1-tap cleanup: automatically deletes identical/near-identical duplicate messages in this room. */
+    /** Public 1-tap cleanup: deletes duplicate messages AND re-sorts verified messages chronologically. */
     suspend fun deduplicateSession(sessionId: Long): Int = persistMutex.withLock {
         val removed = deduplicateSessionLocked(sessionId)
-        if (removed > 0) {
+        val reordered = sortVerifiedChronologicallyLocked(sessionId)
+        if (removed > 0 || reordered) {
             db.sessionDao().touchTime(sessionId, System.currentTimeMillis())
         }
         removed
@@ -1111,7 +1112,20 @@ class TranslationCoordinator(
                 removed += dups.size
             }
         }
+        sortVerifiedChronologicallyLocked(sessionId)
         return removed
+    }
+
+    private suspend fun sortVerifiedChronologicallyLocked(sessionId: Long): Boolean {
+        val verified = db.messageDao().allVerifiedAsc(sessionId)
+        if (verified.size < 2) return false
+        val currentIds = verified.map { it.id }
+        val sortedIds = TimelineOrderer.sortVerifiedChronologically(verified.map { it.toTimelineNode() })
+        if (sortedIds == currentIds) return false
+        sortedIds.forEachIndexed { idx, id ->
+            db.messageDao().updateRank(id, (idx + 1) * TimelineOrderer.RANK_STEP)
+        }
+        return true
     }
 
     private fun MessageEntity.toDedupeCandidate(): DedupeCandidate = DedupeCandidate(
@@ -1154,10 +1168,12 @@ class TranslationCoordinator(
         val src = db.messageDao().pendingByBatchAsc(sessionId, sourceBatchId)
         if (src.isEmpty()) return
         val dst = db.messageDao().pendingByBatchAsc(sessionId, targetBatchId)
+        val srcMed = TimelineOrderer.robustMedianTime(src.map { it.sentTimeMin })
+        val dstMed = TimelineOrderer.robustMedianTime(dst.map { it.sentTimeMin })
         val promo = TimelineOrderer.planBatchPromotion(
             verified = dst.map { it.toTimelineNode() },
             batch = src.map { it.toTimelineNode() },
-            targetDate = "2099-01-01", // unused when anchors match; appends cleanly otherwise
+            targetDate = if (srcMed != null && dstMed != null && srcMed < dstMed) "1970-01-01" else "2099-01-01",
         )
         for (dupId in promo.duplicateBatchIds) db.messageDao().deleteById(dupId)
         val srcSet = src.map { it.id }.toHashSet() - promo.duplicateBatchIds.toSet()
