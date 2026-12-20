@@ -157,26 +157,50 @@ object TimelineOrderer {
         }
 
         // 3. Propagate verified status & date along contiguous same-day neighbors
-        //    (NEVER cross a date divider or an unmarked late-night -> next-day wrap!)
+        //    (NEVER cross a date divider or an unmarked late-night -> next-day wrap, even across null-timestamp bubbles!)
+        var lastFwdTime = sTime[0]
         for (i in 1 until screen.size) {
-            if (isVerified[i] || !isVerified[i - 1]) continue
-            if (hasDividerBetween(i - 1, i)) continue
-            val pt = sTime[i - 1]
+            if (isVerified[i]) {
+                if (sTime[i] >= 0) lastFwdTime = sTime[i]
+                continue
+            }
+            if (!isVerified[i - 1]) {
+                if (sTime[i] >= 0) lastFwdTime = sTime[i]
+                continue
+            }
+            if (hasDividerBetween(i - 1, i)) {
+                lastFwdTime = sTime[i]
+                continue
+            }
+            val pt = if (sTime[i - 1] >= 0) sTime[i - 1] else lastFwdTime
             val ct = sTime[i]
             if (pt >= 0 && ct >= 0 && isLikelyMidnightWrap(pt, ct)) continue
             isVerified[i] = true
             sDate[i] = sDate[i - 1]
             sConfirmed[i] = sConfirmed[i - 1]
+            if (ct >= 0) lastFwdTime = ct
         }
+        var lastBwdTime = sTime[screen.lastIndex]
         for (i in screen.size - 2 downTo 0) {
-            if (isVerified[i] || !isVerified[i + 1]) continue
-            if (hasDividerBetween(i, i + 1)) continue
-            val nt = sTime[i + 1]
+            if (isVerified[i]) {
+                if (sTime[i] >= 0) lastBwdTime = sTime[i]
+                continue
+            }
+            if (!isVerified[i + 1]) {
+                if (sTime[i] >= 0) lastBwdTime = sTime[i]
+                continue
+            }
+            if (hasDividerBetween(i, i + 1)) {
+                lastBwdTime = sTime[i]
+                continue
+            }
+            val nt = if (sTime[i + 1] >= 0) sTime[i + 1] else lastBwdTime
             val ct = sTime[i]
             if (nt >= 0 && ct >= 0 && isLikelyMidnightWrap(ct, nt)) continue
             isVerified[i] = true
             sDate[i] = sDate[i + 1]
             sConfirmed[i] = sConfirmed[i + 1]
+            if (ct >= 0) lastBwdTime = ct
         }
 
         // 4. Check overlap with every existing pending batch for auto-heal or seamless stitching

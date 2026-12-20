@@ -8,6 +8,7 @@ import android.graphics.RectF
 import com.contextlens.translator.data.BoxRect
 import com.contextlens.translator.data.BubbleAlignment
 import com.contextlens.translator.data.DetectedBubble
+import com.contextlens.translator.data.DiagnosticLog
 import com.contextlens.translator.nlp.OcrLineCleaner
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -193,7 +194,7 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
         // Also stitch centered date-divider candidates (cap at 5 per screen)
         val cappedDividers = dateDividerRects.take(5)
         for (di in cappedDividers.indices) {
-            prepareContrastStripBitmap(frame, cappedDividers[di], targetH = 72f)?.let {
+            prepareContrastStripBitmap(frame, cappedDividers[di], targetH = 112f)?.let {
                 tasks.add(CropTask(di, 4, it))
             }
         }
@@ -321,22 +322,28 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
         }
         val parsedDividers = mutableListOf<Pair<Int, String>>()
         for (di in cappedDividers.indices) {
-            var dStr = parseDateDivider(dividerTexts[di].orEmpty())
+            val koRaw = dividerTexts[di].orEmpty()
+            var zhRaw = ""
+            var dStr = parseDateDivider(koRaw)
             // Fallback to bundled offline Chinese recognizer for `YYYY年M月D日` / `今天` / `昨天`
             if (dStr == null) {
-                val retryBmp = prepareContrastStripBitmap(frame, cappedDividers[di], targetH = 82f)
+                val retryBmp = prepareContrastStripBitmap(frame, cappedDividers[di], targetH = 112f)
                 if (retryBmp != null) {
-                    val zhText = try {
+                    zhRaw = try {
                         runRecognizerJoined(retryBmp, chineseRecognizer)
                     } finally {
                         retryBmp.recycle()
                     }
-                    dStr = parseDateDivider(zhText)
+                    dStr = parseDateDivider(zhRaw)
                 }
             }
+            val r = cappedDividers[di]
+            val cy = (r.top + r.bottom) / 2
+            if (koRaw.isNotBlank() || zhRaw.isNotBlank()) {
+                DiagnosticLog.log("DATE_OCR", "y=$cy ko='$koRaw' zh='$zhRaw' -> ${dStr ?: "REJECTED"}")
+            }
             if (dStr != null) {
-                val r = cappedDividers[di]
-                parsedDividers.add(((r.top + r.bottom) / 2) to dStr)
+                parsedDividers.add(cy to dStr)
             }
         }
         return BatchOcrOutput(results.map { it ?: OcrBubbleResult("") }, parsedDividers)
@@ -703,6 +710,69 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             return if (h in 0..23 && min in 0..59) h * 60 + min else null
         }
 
+        private val DOW_ZH_RE = Regex("(?:星期|週|周)([一二三四五六日天])")
+        private val DOW_KO_RE = Regex("([월화수목금토일])요일")
+        private val DOW_EN_RE = Regex("\\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\\b", RegexOption.IGNORE_CASE)
+
+        private fun parseDayOfWeekHint(text: String): java.time.DayOfWeek? {
+            DOW_ZH_RE.find(text)?.let { m ->
+                return when (m.groupValues[1]) {
+                    "一" -> java.time.DayOfWeek.MONDAY
+                    "二" -> java.time.DayOfWeek.TUESDAY
+                    "三" -> java.time.DayOfWeek.WEDNESDAY
+                    "四" -> java.time.DayOfWeek.THURSDAY
+                    "五" -> java.time.DayOfWeek.FRIDAY
+                    "六" -> java.time.DayOfWeek.SATURDAY
+                    "日", "天" -> java.time.DayOfWeek.SUNDAY
+                    else -> null
+                }
+            }
+            DOW_KO_RE.find(text)?.let { m ->
+                return when (m.groupValues[1]) {
+                    "월" -> java.time.DayOfWeek.MONDAY
+                    "화" -> java.time.DayOfWeek.TUESDAY
+                    "수" -> java.time.DayOfWeek.WEDNESDAY
+                    "목" -> java.time.DayOfWeek.THURSDAY
+                    "금" -> java.time.DayOfWeek.FRIDAY
+                    "토" -> java.time.DayOfWeek.SATURDAY
+                    "일" -> java.time.DayOfWeek.SUNDAY
+                    else -> null
+                }
+            }
+            DOW_EN_RE.find(text)?.let { m ->
+                return when (m.groupValues[1].lowercase()) {
+                    "mon" -> java.time.DayOfWeek.MONDAY
+                    "tue" -> java.time.DayOfWeek.TUESDAY
+                    "wed" -> java.time.DayOfWeek.WEDNESDAY
+                    "thu" -> java.time.DayOfWeek.THURSDAY
+                    "fri" -> java.time.DayOfWeek.FRIDAY
+                    "sat" -> java.time.DayOfWeek.SATURDAY
+                    "sun" -> java.time.DayOfWeek.SUNDAY
+                    else -> null
+                }
+            }
+            return null
+        }
+
+        private fun validateParsedDate(
+            dt: java.time.LocalDate,
+            today: java.time.LocalDate,
+            dowHint: java.time.DayOfWeek?,
+        ): String? {
+            if (dt.year < 2020 || dt.isAfter(today.plusDays(1))) return null
+            if (dowHint != null && dt.dayOfWeek != dowHint) {
+                // Attempt 1-digit year repair if the month/day match today's year & day-of-week checksum
+                if (dt.year != today.year) {
+                    val repaired = runCatching { java.time.LocalDate.of(today.year, dt.monthValue, dt.dayOfMonth) }.getOrNull()
+                    if (repaired != null && !repaired.isAfter(today.plusDays(1)) && repaired.dayOfWeek == dowHint) {
+                        return repaired.toString()
+                    }
+                }
+                return null
+            }
+            return dt.toString()
+        }
+
         fun parseDateDivider(
             raw: String,
             today: java.time.LocalDate = java.time.LocalDate.now(),
@@ -712,12 +782,18 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             if (TODAY_WORD_RE.matches(cleaned)) return today.toString()
             if (YESTERDAY_WORD_RE.matches(cleaned)) return today.minusDays(1).toString()
 
+            val dowHint = parseDayOfWeekHint(cleaned)
+
             DATE_DIVIDER_RE.find(cleaned)?.let { m ->
                 val y = m.groupValues[1].toIntOrNull()
                 val mo = m.groupValues[2].toIntOrNull()
                 val d = m.groupValues[3].toIntOrNull()
-                if (y != null && mo != null && d != null) {
-                    runCatching { java.time.LocalDate.of(y, mo, d).toString() }.getOrNull()?.let { return it }
+                return if (y != null && mo != null && d != null) {
+                    runCatching { java.time.LocalDate.of(y, mo, d) }.getOrNull()?.let { dt ->
+                        validateParsedDate(dt, today, dowHint)
+                    }
+                } else {
+                    null
                 }
             }
             EN_MONTH_DATE_RE.find(cleaned)?.let { m ->
@@ -732,8 +808,10 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                     runCatching {
                         var dt = java.time.LocalDate.of(y, mon, d)
                         if (m.groupValues[3].isEmpty() && dt.isAfter(today)) dt = dt.minusYears(1)
-                        dt.toString()
-                    }.getOrNull()?.let { return it }
+                        dt
+                    }.getOrNull()?.let { dt ->
+                        validateParsedDate(dt, today, dowHint)?.let { return it }
+                    }
                 }
             }
             SHORT_MD_DATE_RE.find(cleaned)?.let { m ->
@@ -743,8 +821,10 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                     runCatching {
                         var dt = java.time.LocalDate.of(today.year, mo, d)
                         if (dt.isAfter(today)) dt = dt.minusYears(1)
-                        dt.toString()
-                    }.getOrNull()?.let { return it }
+                        dt
+                    }.getOrNull()?.let { dt ->
+                        validateParsedDate(dt, today, dowHint)?.let { return it }
+                    }
                 }
             }
             return null

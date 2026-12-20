@@ -388,4 +388,17 @@ class ArtistAndTimelineTest {
         val idx = TimelineOrderer.findDateInsertionIndex(verified, "2026-12-20", listOf(8 * 60))
         assertEquals(0, idx)
     }
+
+    @Test
+    fun parseDateDividerRejectsMismatchedDayOfWeekAndFutureDates() {
+        val today = java.time.LocalDate.of(2026, 12, 20)
+        // 2026-12-19 is Saturday; OCR misread as 2025-02-09 (which is Sunday!) -> must reject
+        assertNull(KoreanOcrEngine.parseDateDivider("2025年02月09日 星期六", today))
+        // 1-digit year OCR typo (2025 instead of 2026) with matching Saturday checksum -> auto-repairs to 2026-12-19!
+        assertEquals("2026-12-19", KoreanOcrEngine.parseDateDivider("2025年12月19日 星期六", today))
+        // Future date -> rejected
+        assertNull(KoreanOcrEngine.parseDateDivider("2027年01月05日", today))
+        // Valid matching date
+        assertEquals("2026-12-19", KoreanOcrEngine.parseDateDivider("2026년 12월 19일 토요일", today))
+    }
 }

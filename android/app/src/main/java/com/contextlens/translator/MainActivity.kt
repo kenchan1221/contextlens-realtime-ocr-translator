@@ -107,6 +107,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.contextlens.translator.data.DiagnosticLog
 import com.contextlens.translator.data.OverlayDisplayMode
 import com.contextlens.translator.data.RuntimeSettings
 import com.contextlens.translator.data.SlangNote
@@ -119,6 +120,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -1088,6 +1092,8 @@ private fun ArtistRoomDetail(
     val scope = rememberCoroutineScope()
     val json = remember { Json { ignoreUnknownKeys = true } }
     var ascending by remember(room.id) { mutableStateOf(true) }
+    var editingDateHeader by remember(room.id) { mutableStateOf<String?>(null) }
+    var editingDateInput by remember(room.id) { mutableStateOf("") }
     var menuOpen by remember { mutableStateOf(false) }
     var showPendingSheet by remember(room.id) { mutableStateOf(false) }
     val messages: List<MessageEntity> by app.coordinator
@@ -1409,6 +1415,23 @@ private fun ArtistRoomDetail(
                             }
                         },
                     )
+                    DropdownMenuItem(
+                        text = { Text("匯出診斷 Log（${DiagnosticLog.count()} 行）") },
+                        onClick = {
+                            menuOpen = false
+                            scope.launch {
+                                val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                                val fileName = "contextlens_debug_$stamp.log"
+                                saveJsonToDownloads(ctx, fileName, DiagnosticLog.dump())
+                                    .onSuccess { path ->
+                                        Toast.makeText(ctx, "已儲存診斷 Log：$path", Toast.LENGTH_LONG).show()
+                                    }
+                                    .onFailure { err ->
+                                        Toast.makeText(ctx, "匯出 Log 失敗：${err.message}", Toast.LENGTH_LONG).show()
+                                    }
+                            }
+                        },
+                    )
                     DropdownMenuItem(text = { Text("重新命名") }, onClick = { menuOpen = false; onRename() })
                     DropdownMenuItem(text = { Text("合併到其他聊天室") }, enabled = canMerge, onClick = { menuOpen = false; onMerge() })
                     DropdownMenuItem(text = { Text("刪除聊天室") }, onClick = { menuOpen = false; onDelete() })
@@ -1472,12 +1495,16 @@ private fun ArtistRoomDetail(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = formatRoomDateHeader(m.sentDate),
+                                text = "${formatRoomDateHeader(m.sentDate)} ✎",
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .clickable {
+                                        editingDateHeader = m.sentDate
+                                        editingDateInput = LocalDate.now().toString()
+                                    }
                                     .padding(horizontal = 12.dp, vertical = 3.dp),
                             )
                         }
@@ -1541,6 +1568,59 @@ private fun ArtistRoomDetail(
                 }
             }
         }
+    }
+
+    editingDateHeader?.let { oldDate ->
+        val today = LocalDate.now()
+        AlertDialog(
+            onDismissRequest = { editingDateHeader = null },
+            title = { Text("修正日期（$oldDate）", fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("將此日期底下所有訊息改為正確日期，並自動重新排序：", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("今天" to today, "昨天" to today.minusDays(1), "前天" to today.minusDays(2)).forEach { (lbl, d) ->
+                            OutlinedButton(
+                                onClick = {
+                                    val target = d.toString()
+                                    editingDateHeader = null
+                                    scope.launch {
+                                        val n = app.coordinator.reassignVerifiedDate(room.id, oldDate, target)
+                                        Toast.makeText(ctx, "已將 $n 則訊息改為 $target 並重新排序", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) { Text(lbl, fontSize = 12.sp) }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = editingDateInput,
+                        onValueChange = { editingDateInput = it },
+                        label = { Text("手動輸入（YYYY-MM-DD）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val parsed = runCatching { LocalDate.parse(editingDateInput.trim()) }.getOrNull()
+                    if (parsed == null) {
+                        Toast.makeText(ctx, "日期格式需為 YYYY-MM-DD", Toast.LENGTH_SHORT).show()
+                    } else {
+                        val target = parsed.toString()
+                        editingDateHeader = null
+                        scope.launch {
+                            val n = app.coordinator.reassignVerifiedDate(room.id, oldDate, target)
+                            Toast.makeText(ctx, "已將 $n 則訊息改為 $target 並重新排序", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }) { Text("套用") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingDateHeader = null }) { Text("取消") }
+            },
+        )
     }
 }
 

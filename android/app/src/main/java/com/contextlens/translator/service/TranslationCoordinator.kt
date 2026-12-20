@@ -2,6 +2,7 @@ package com.contextlens.translator.service
 
 import com.contextlens.translator.data.ContextTurn
 import com.contextlens.translator.data.DetectedBubble
+import com.contextlens.translator.data.DiagnosticLog
 import com.contextlens.translator.data.ReplyTranslationResult
 import com.contextlens.translator.data.RouteDecision
 import com.contextlens.translator.data.RouteTier
@@ -985,6 +986,14 @@ class TranslationCoordinator(
             dateDividers = dateDividers,
             nextNewBatchId = nextBatchId,
         )
+        DiagnosticLog.log(
+            "TIMELINE",
+            "sid=$sessionId ver=${verified.size} pendBatches=${pendingByBatch.size} divs=$dateDividers " +
+                "screen=${screenNodes.map { "(y=${it.centerY},t=${ArtistNormalizer.formatTimeMin(it.sentTimeMin)},'${it.normalizedText.take(12)}')" }} " +
+                "-> vMatch=${plan.verifiedMatched.size} vIns=${plan.verifiedInserted.map { "${it.screenIndex}@${it.sentDate}" }} " +
+                "promo=${plan.batchesToPromote.map { "${it.batchId}->${it.resolvedDate}" }} " +
+                "pBatch=${plan.targetPendingBatchId} pIns=${plan.pendingInserted.size}"
+        )
 
         suspend fun insertPlacement(
             screenIdx: Int,
@@ -1093,6 +1102,17 @@ class TranslationCoordinator(
             db.sessionDao().touchTime(sessionId, System.currentTimeMillis())
         }
         removed
+    }
+
+    /** Reassigns all verified messages under a misread OCR date (e.g. 2025-02-09) to the corrected date and re-sorts. */
+    suspend fun reassignVerifiedDate(sessionId: Long, oldDate: String, newDate: String): Int = persistMutex.withLock {
+        if (oldDate == newDate) return@withLock 0
+        val updated = db.messageDao().reassignVerifiedDate(sessionId, oldDate, newDate)
+        if (updated > 0) {
+            deduplicateSessionLocked(sessionId)
+            db.sessionDao().touchTime(sessionId, System.currentTimeMillis())
+        }
+        updated
     }
 
     private suspend fun deduplicateSessionLocked(sessionId: Long): Int {

@@ -173,6 +173,12 @@ interface MessageDao {
     suspend fun updateTimestamp(id: Long, sentDate: String?, dateConfirmed: Boolean, sentTimeMin: Int?)
 
     @Query(
+        "UPDATE messages SET sentDate = :newDate, dateConfirmed = 1 " +
+            "WHERE sessionId = :sessionId AND pendingBatchId IS NULL AND sentDate = :oldDate"
+    )
+    suspend fun reassignVerifiedDate(sessionId: Long, oldDate: String, newDate: String): Int
+
+    @Query(
         "UPDATE messages SET pendingBatchId = NULL, sentDate = :sentDate, dateConfirmed = 1, " +
             "orderRank = :orderRank WHERE id = :id"
     )
