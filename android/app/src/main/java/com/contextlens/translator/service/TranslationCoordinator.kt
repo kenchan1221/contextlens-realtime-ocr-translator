@@ -16,6 +16,7 @@ import com.contextlens.translator.data.db.SessionEntity
 import com.contextlens.translator.data.db.TranslationCacheEntity
 import com.contextlens.translator.net.DeepSeekClient
 import com.contextlens.translator.nlp.ArtistNormalizer
+import com.contextlens.translator.nlp.DedupeCandidate
 import com.contextlens.translator.nlp.ExistingTimelineNode
 import com.contextlens.translator.nlp.GlossaryEngine
 import com.contextlens.translator.nlp.KoreanNormalizer
@@ -1076,12 +1077,54 @@ class TranslationCoordinator(
         }
 
         if (plan.verifiedInserted.isNotEmpty() || plan.pendingInserted.isNotEmpty() || healedTotal > 0) {
+            deduplicateSessionLocked(sessionId)
             db.sessionDao().touch(sessionId, saveNow, glossaryId)
         }
         val hitBaseline = baselineVerifiedIds.isNotEmpty() &&
             plan.verifiedMatched.any { it.existingId in baselineVerifiedIds }
         PersistStats(plan.verifiedInserted.size, plan.pendingInserted.size, healedTotal, hitBaseline)
     }
+
+    /** Public 1-tap cleanup: automatically deletes identical/near-identical duplicate messages in this room. */
+    suspend fun deduplicateSession(sessionId: Long): Int = persistMutex.withLock {
+        val removed = deduplicateSessionLocked(sessionId)
+        if (removed > 0) {
+            db.sessionDao().touchTime(sessionId, System.currentTimeMillis())
+        }
+        removed
+    }
+
+    private suspend fun deduplicateSessionLocked(sessionId: Long): Int {
+        var removed = 0
+        val verified = db.messageDao().allVerifiedAsc(sessionId)
+        val verifiedDups = TimelineOrderer.findDuplicateMessageIds(verified.map { it.toDedupeCandidate() })
+        if (verifiedDups.isNotEmpty()) {
+            verifiedDups.chunked(200).forEach { db.messageDao().deleteByIds(it) }
+            removed += verifiedDups.size
+        }
+        val pending = db.messageDao().allPendingAsc(sessionId)
+        val byBatch = pending.filter { it.pendingBatchId != null }.groupBy { it.pendingBatchId!! }
+        for ((_, rows) in byBatch) {
+            val dups = TimelineOrderer.findDuplicateMessageIds(rows.map { it.toDedupeCandidate() })
+            if (dups.isNotEmpty()) {
+                dups.chunked(200).forEach { db.messageDao().deleteByIds(it) }
+                removed += dups.size
+            }
+        }
+        return removed
+    }
+
+    private fun MessageEntity.toDedupeCandidate(): DedupeCandidate = DedupeCandidate(
+        id = id,
+        sourceHash = sourceHash,
+        sourceText = sourceText,
+        normalizedText = normalizedText,
+        replyToText = replyToText,
+        translation = translation,
+        sentDate = sentDate,
+        dateConfirmed = dateConfirmed,
+        sentTimeMin = sentTimeMin,
+    )
 
     private suspend fun promoteBatchLocked(sessionId: Long, batchId: Long, targetDate: String): Int {
         val batch = db.messageDao().pendingByBatchAsc(sessionId, batchId)

@@ -1383,6 +1383,17 @@ private fun ArtistRoomDetail(
                         },
                     )
                     DropdownMenuItem(
+                        text = { Text("清理重複訊息") },
+                        onClick = {
+                            menuOpen = false
+                            scope.launch {
+                                val removed = app.coordinator.deduplicateSession(room.id)
+                                val msg = if (removed > 0) "已自動刪除 $removed 則重複訊息" else "沒有發現重複訊息"
+                                Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("匯出 JSON 檔") },
                         onClick = {
                             menuOpen = false

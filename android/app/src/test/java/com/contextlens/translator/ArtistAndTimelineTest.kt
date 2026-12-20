@@ -1,6 +1,7 @@
 package com.contextlens.translator
 
 import com.contextlens.translator.nlp.ArtistNormalizer
+import com.contextlens.translator.nlp.DedupeCandidate
 import com.contextlens.translator.nlp.ExistingTimelineNode
 import com.contextlens.translator.nlp.GlossaryEngine
 import com.contextlens.translator.nlp.OcrLineCleaner
@@ -331,5 +332,30 @@ class ArtistAndTimelineTest {
         assertEquals(2, plan.verifiedInserted.size)
         assertTrue(plan.verifiedInserted.all { it.sentDate == "2026-12-20" && it.dateConfirmed })
         assertNull(plan.targetPendingBatchId)
+    }
+
+    @Test
+    fun duplicateDetectorDeletesIdenticalAndFuzzyJitterWhileKeepingBestCopy() {
+        val nodes = listOf(
+            // Untranslated first copy vs translated second copy -> must delete id=1 and keep id=2
+            DedupeCandidate(1L, "h1", "잠이나잘래...", "잠이나잘래...", "", "", "2026-12-20", true, null),
+            DedupeCandidate(2L, "h2", "잠이나잘래..", "잠이나잘래..", "", "我要去睡覺了…", "2026-12-20", true, 15),
+            // Fuzzy OCR-jitter duplicate -> must delete id=4 (untranslated) and keep id=3 (translated)
+            DedupeCandidate(3L, "h3", "하다가 쫌 지루해서 얘 시작해쏘. ㅋㅋㅋ ㅋ", "하다가 쫌 지루해서 얘 시작해쏘. ㅋㅋㅋ ㅋ", "", "做一做有點無聊就開始這個了哈哈", "2026-12-20", true, 20),
+            DedupeCandidate(4L, "h4", "하다가 쫌 지루해서 얘 시작해쏘, ㅋㅋㅋㅋ", "하다가 쫌 지루해서 얘 시작해쏘, ㅋㅋㅋㅋ", "", "", "2026-12-20", true, null),
+        )
+        val dups = TimelineOrderer.findDuplicateMessageIds(nodes)
+        assertEquals(listOf(1L, 4L), dups)
+    }
+
+    @Test
+    fun duplicateDetectorPreservesLegitimateRepeatsAcrossDaysOrHours() {
+        val nodes = listOf(
+            DedupeCandidate(10L, "h10", "안농", "안농", "", "哈囉", "2026-12-19", true, 9 * 60),
+            DedupeCandidate(11L, "h10", "안농", "안농", "", "哈囉", "2026-12-20", true, 9 * 60),
+            DedupeCandidate(12L, "h10", "안농", "안농", "", "哈囉", "2026-12-20", true, 21 * 60),
+        )
+        val dups = TimelineOrderer.findDuplicateMessageIds(nodes)
+        assertTrue(dups.isEmpty())
     }
 }

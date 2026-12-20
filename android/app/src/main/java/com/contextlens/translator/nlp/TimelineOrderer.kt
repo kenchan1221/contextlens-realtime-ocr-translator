@@ -50,6 +50,18 @@ data class PendingBatchPromotion(
     val mergedIntoVerified: Boolean = true,
 )
 
+data class DedupeCandidate(
+    val id: Long,
+    val sourceHash: String,
+    val sourceText: String,
+    val normalizedText: String,
+    val replyToText: String,
+    val translation: String,
+    val sentDate: String?,
+    val dateConfirmed: Boolean,
+    val sentTimeMin: Int?,
+)
+
 data class StrictTimelinePlan(
     /** Verified screen nodes matched to existing official messages (may enrich missing date/time). */
     val verifiedMatched: List<MatchedNodeUpdate>,
@@ -710,5 +722,82 @@ object TimelineOrderer {
             }
         }
         return 0.0
+    }
+
+    /**
+     * Identifies redundant/identical duplicate message IDs within a chronologically ordered list
+     * (verified chatroom history or a single pending batch). Keeps the highest-quality copy
+     * (translated > has timestamp > has reply context > cleaner OCR text) while preserving
+     * legitimate repeated messages sent on different days or > 2 minutes apart.
+     */
+    fun findDuplicateMessageIds(
+        nodes: List<DedupeCandidate>,
+        windowSize: Int = 5,
+    ): List<Long> {
+        if (nodes.size < 2) return emptyList()
+
+        data class Prepared(
+            val node: DedupeCandidate,
+            val core: String,
+            val bi: Map<String, Int>,
+            val quality: Int,
+        )
+
+        fun qualityOf(n: DedupeCandidate): Int {
+            var q = 0
+            if (n.translation.isNotBlank()) q += 100
+            if (n.sentTimeMin != null) q += 20
+            if (n.replyToText.isNotBlank()) q += 15
+            if (n.dateConfirmed) q += 10
+            return q
+        }
+
+        val kept = mutableListOf<Prepared>()
+        val toDelete = mutableListOf<Long>()
+
+        for (n in nodes) {
+            val core = hangulCore(n.normalizedText.ifBlank { n.sourceText })
+            val prep = Prepared(n, core, bigrams(core), qualityOf(n))
+
+            var dupIdx = -1
+            val start = max(0, kept.size - windowSize)
+            for (k in kept.size - 1 downTo start) {
+                val prev = kept[k]
+                if (prev.node.sentDate != n.sentDate) continue
+                val t1 = prev.node.sentTimeMin
+                val t2 = n.sentTimeMin
+                if (t1 != null && t2 != null && abs(t1 - t2) > 2) continue
+
+                val exactHash = prev.node.sourceHash.isNotEmpty() && prev.node.sourceHash == n.sourceHash
+                val exactCore = core.length >= 2 && core == prev.core
+                val fuzzyCore = !exactHash && !exactCore && core.length >= 6 && prev.core.length >= 6 &&
+                    fuzzyCoreSimilarity(core, prep.bi, prev.core, prev.bi) >= 0.82
+
+                if (exactHash || exactCore || fuzzyCore) {
+                    dupIdx = k
+                    break
+                }
+            }
+
+            if (dupIdx < 0) {
+                kept.add(prep)
+            } else {
+                val existing = kept[dupIdx]
+                val curBetter = when {
+                    prep.quality != existing.quality -> prep.quality > existing.quality
+                    // Same quality: prefer cleaner (shorter) OCR text when cores match
+                    prep.node.sourceText.length != existing.node.sourceText.length ->
+                        prep.node.sourceText.length < existing.node.sourceText.length
+                    else -> false
+                }
+                if (curBetter) {
+                    toDelete.add(existing.node.id)
+                    kept[dupIdx] = prep
+                } else {
+                    toDelete.add(prep.node.id)
+                }
+            }
+        }
+        return toDelete
     }
 }
