@@ -1,12 +1,14 @@
 package com.contextlens.translator
 
 import com.contextlens.translator.nlp.ArtistNormalizer
+import com.contextlens.translator.nlp.BubbleTracker
 import com.contextlens.translator.nlp.DedupeCandidate
 import com.contextlens.translator.nlp.ExistingTimelineNode
 import com.contextlens.translator.nlp.GlossaryEngine
 import com.contextlens.translator.nlp.OcrLineCleaner
 import com.contextlens.translator.nlp.ScreenTimelineNode
 import com.contextlens.translator.nlp.TimelineOrderer
+import com.contextlens.translator.nlp.TrackObservation
 import com.contextlens.translator.vision.KoreanOcrEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -59,6 +61,9 @@ class ArtistAndTimelineTest {
         assertEquals(17 * 60 + 30, KoreanOcrEngine.parseTimestampMinutes("오후 5:30"))
         assertEquals(0 * 60 + 15, KoreanOcrEngine.parseTimestampMinutes("12:15 AM"))
         assertNull(KoreanOcrEngine.parseTimestampMinutes("hello world"))
+        assertNull(KoreanOcrEngine.parseTimestampMinutes("25:09"))
+        assertNull(KoreanOcrEngine.parseTimestampMinutes("103:21"))
+        assertNull(KoreanOcrEngine.parseTimestampMinutes("18:32 AM"))
 
         val fixedToday = java.time.LocalDate.of(2026, 12, 19)
         assertEquals("2026-12-18", KoreanOcrEngine.parseDateDivider("2026年12月18日 星期五", fixedToday))
@@ -170,6 +175,119 @@ class ArtistAndTimelineTest {
     }
 
     @Test
+    fun repeatedReactionsOnAnOlderPageCannotConfirmTheDateOrPromoteItsBatch() {
+        val boundary = listOf(
+            sc(0, "마지막 버스를 탔어요", 180, 1438),
+            sc(1, "오늘 첫 출발입니다", 420, 2),
+            sc(2, "ㅋㅋㅋ", 570, 21),
+            sc(3, "다음 정류장입니다", 720, 22),
+            sc(4, "ㅋㅋㅋ", 870, 23),
+        )
+        val first = TimelineOrderer.planStrict(
+            emptyList(), emptyMap(), boundary, listOf(300 to "2026-05-10"), 1L,
+        )
+        val verified = first.verifiedInserted.map { p ->
+            ex(p.screenIndex.toLong(), boundary[p.screenIndex].normalizedText, p.orderRank, p.sentDate, true, p.sentTimeMin)
+        }
+        val pending = first.pendingInserted.map { p ->
+            ex(10L, boundary[p.screenIndex].normalizedText, p.orderRank, timeMin = p.sentTimeMin)
+        }
+        val older = listOf(
+            sc(0, "창문을 열었어요", 240),
+            sc(1, "ㅋㅋㅋ", 390, 21),
+            sc(2, "와!", 690, 370),
+            sc(3, "ㅋㅋㅋ", 840),
+            sc(4, "마지막 버스를 탔어요", 1140, 1438),
+        )
+        val next = TimelineOrderer.planStrict(verified, mapOf(1L to pending), older, emptyList(), 2L)
+        assertEquals(0, next.verifiedMatched.size)
+        assertTrue(next.verifiedInserted.isEmpty())
+        assertTrue(next.batchesToPromote.isEmpty())
+        assertEquals(1L, next.targetPendingBatchId)
+        assertEquals(listOf(0, 1, 2, 3), next.pendingInserted.map { it.screenIndex })
+    }
+
+    @Test
+    fun dividerRulesOutEvenAnExactMatchUntilAnEarlierDateIsSeen() {
+        val recurring = "이동을 시작합니다"
+        val verified = listOf(ex(1, recurring, 1000.0, "2026-05-10", timeMin = 450))
+        val first = TimelineOrderer.planStrict(
+            verified, emptyMap(), listOf(sc(0, recurring, 200, 450), sc(1, "새로운 여정이에요", 550)),
+            listOf(340 to "2026-05-10"), 10L,
+        )
+        assertEquals(listOf(0), first.pendingInserted.map { it.screenIndex })
+        assertEquals(listOf(1), first.verifiedInserted.map { it.screenIndex })
+        assertEquals("2026-05-10", first.pendingBeforeDate)
+        val pending = listOf(
+            ex(2, recurring, first.pendingInserted.single().orderRank, timeMin = 450)
+                .copy(pendingBeforeDate = first.pendingBeforeDate)
+        )
+        val page = listOf(sc(0, "출발을 준비해요", 180), sc(1, recurring, 450, 450))
+        val next = TimelineOrderer.planStrict(verified, mapOf(10L to pending), page, emptyList(), 11L)
+        assertTrue(next.verifiedInserted.isEmpty())
+        assertTrue(next.batchesToPromote.isEmpty())
+        assertEquals(10L, next.targetPendingBatchId)
+        assertEquals("2026-05-10", next.pendingBeforeDate)
+
+        val dated = TimelineOrderer.planStrict(verified, mapOf(10L to pending), page, listOf(80 to "2026-05-07"), 12L)
+        assertEquals("2026-05-07", dated.batchesToPromote.single().resolvedDate)
+    }
+
+    @Test
+    fun repeatedDailyAnnouncementRequiresAnUnambiguousNeighbour() {
+        val recurring = "점심시간이 되었습니다"
+        val verified = listOf(
+            ex(1, recurring, 1000.0, "2026-03-02"),
+            ex(2, "오늘 메뉴는 감자예요", 2000.0, "2026-03-05"),
+            ex(3, recurring, 3000.0, "2026-03-05"),
+        )
+        val page = listOf(sc(0, recurring, 300), sc(1, "맛있게 먹어요", 450))
+        val ambiguous = TimelineOrderer.planStrict(verified, emptyMap(), page, emptyList(), 10L)
+        assertTrue(ambiguous.verifiedInserted.isEmpty())
+        assertEquals(2, ambiguous.pendingInserted.size)
+        val distinct = listOf(sc(0, "오늘 메뉴는 감자예요", 150)) + page.map { it.copy(index = it.index + 1) }
+        val dated = TimelineOrderer.planStrict(verified, emptyMap(), distinct, emptyList(), 11L)
+        assertEquals("2026-03-05", dated.verifiedInserted.single().sentDate)
+        assertEquals(listOf(2L, 3L), dated.verifiedMatched.map { it.existingId })
+    }
+
+    @Test
+    fun aLateDividerSplitsAnUndatedScanBeforeOnlyTheLowerPartIsPromoted() {
+        val page = listOf(
+            sc(0, "저녁 운동을 마쳤어요", 220),
+            sc(1, "아침 운동을 시작해요", 580),
+            sc(2, "같이 달려 볼까요", 740, 500),
+        )
+        val blind = TimelineOrderer.planStrict(emptyList(), emptyMap(), page, emptyList(), 71L)
+        val stored = blind.pendingInserted.map { p ->
+            ex(30L + p.screenIndex, page[p.screenIndex].normalizedText, p.orderRank, timeMin = p.sentTimeMin)
+        }
+        val seen = TimelineOrderer.planStrict(
+            emptyList(), mapOf(71L to stored), page.take(2), listOf(400 to "2026-04-02"), 72L,
+        )
+        assertEquals(listOf(30L), seen.pendingMatched.map { it.existingId })
+        assertEquals("2026-04-02", seen.pendingBeforeDate)
+        assertEquals(listOf(1), seen.verifiedInserted.map { it.screenIndex })
+        assertEquals("2026-04-02", seen.batchesToPromote.single().resolvedDate)
+        assertFalse(seen.targetPendingBatchId == seen.batchesToPromote.single().batchId)
+        assertEquals(mapOf(31L to 72L, 32L to 72L), seen.pendingMoves)
+    }
+
+    @Test
+    fun unseenPrefixOfABatchIsNotPulledBelowANewDivider() {
+        val batch = listOf(
+            ex(1, "어느 날인지 몰라요", 1000.0),
+            ex(2, "도서관에 도착했어", 2000.0, timeMin = 2),
+            ex(3, "여기서 기다릴게", 3000.0),
+        )
+        val screen = listOf(sc(0, "집에서 나왔어요", 400, 2), sc(1, "도서관에 도착했어", 550, 2))
+        val plan = TimelineOrderer.planStrict(emptyList(), mapOf(20L to batch), screen, listOf(300 to "2026-04-03"), 21L)
+        val promo = plan.batchesToPromote.single()
+        val promoted = batch.filter { (plan.pendingMoves[it.id] ?: 20L) == promo.batchId }
+        assertEquals(listOf(2L, 3L), promoted.map { it.id })
+    }
+
+    @Test
     fun scrollingUpWithVerifiedAnchorDoesNotCrossUnmarkedMidnightWrap() {
         val verified = listOf(
             ex(1, "오늘 오후 다섯 시", 1000.0, "2026-12-19", timeMin = 17 * 60),
@@ -188,6 +306,21 @@ class ArtistAndTimelineTest {
         assertEquals(77L, plan.targetPendingBatchId)
         assertEquals(1, plan.pendingInserted.size)
         assertEquals(0, plan.pendingInserted[0].screenIndex)
+    }
+
+    @Test
+    fun missingSideClockDoesNotHideAWrapOrBindUntimedBubblesToEitherDay() {
+        val verified = listOf(ex(1, "아침이 밝았어요", 1000.0, "2026-03-09", timeMin = 4))
+        val screen = listOf(
+            sc(0, "불을 끄고 잘게요", 150, 1438),
+            sc(1, "좋은 꿈 꿔요", 300),
+            sc(2, "아침이 밝았어요", 560),
+        )
+        val plan = TimelineOrderer.planStrict(verified, emptyMap(), screen, emptyList(), 90L)
+        assertTrue(plan.verifiedInserted.isEmpty())
+        assertEquals(listOf(1L), plan.verifiedMatched.map { it.existingId })
+        assertEquals(listOf(listOf(0), listOf(1)), plan.pendingBatches.map { b -> b.inserted.map { it.screenIndex } })
+        assertEquals(2, plan.pendingBatches.map { it.batchId }.distinct().size)
     }
 
     @Test
@@ -269,6 +402,21 @@ class ArtistAndTimelineTest {
     }
 
     @Test
+    fun standaloneJamoPassTheSameFiltersAsOrdinaryKoreanBubbles() {
+        fun accepted(raw: String): Boolean {
+            val body = OcrLineCleaner.cleanBubbleLines(listOf(raw))
+            return !KoreanOcrEngine.isVoiceNoteText(body) && KoreanOcrEngine.isTranslatable(body)
+        }
+        assertTrue(accepted("ㅠㅠ"))
+        assertTrue(accepted("ㅜ ㅜ"))
+        assertTrue(accepted("ㅋㅋㅋ"))
+        assertTrue(accepted("고마워"))
+        assertFalse(accepted("0:04"))
+        assertFalse(accepted("TT"))
+        assertFalse(accepted("..."))
+    }
+
+    @Test
     fun fuzzyHangulAnchorStitchesPendingFramesDespiteOcrJitter() {
         // Frame 1 created pending batch 500 with slightly noisy punctuation
         val pending500 = listOf(
@@ -296,7 +444,103 @@ class ArtistAndTimelineTest {
     }
 
     @Test
-    fun morningShortSignOffAnchorsAfternoonMessagesOnSameDay() {
+    fun movingPageKeepsOneJitteredBubbleAndAllSeparateReactions() {
+        val original = listOf(
+            sc(0, "오늘과일바구니야", 260),
+            sc(1, "점심은 같이 먹자", 420),
+            sc(2, "언제 출발할까요", 580),
+            sc(3, "ㅋㅋㅋ", 730),
+            sc(4, "ㅋㅋㅋ", 880),
+        )
+        val first = TimelineOrderer.planStrict(emptyList(), emptyMap(), original, emptyList(), 5L)
+        val stored = first.pendingInserted.map { p ->
+            ex(10L + p.screenIndex, original[p.screenIndex].normalizedText, p.orderRank)
+        }
+        val jitter = "오늘과일파구니야"
+        val moved = listOf(
+            sc(0, jitter, 316).copy(sourceHash = hash(jitter, "무슨 과일이에요"), replyToText = "무슨 과일이에요"),
+            sc(1, "점심은 같이 먹자", 477),
+            sc(2, "언제 출발할까요", 636),
+            sc(3, "ㅋㅋㅋ", 785),
+            sc(4, "ㅋㅋㅋ", 936),
+            sc(5, "ㅋㅋㅋ", 1085),
+        )
+        val centers = stored.zip(original).associate { (row, bubble) -> row.id to bubble.centerY }
+        val second = TimelineOrderer.planStrict(emptyList(), mapOf(5L to stored), moved, emptyList(), 6L, centers)
+        assertEquals(stored.map { it.id }, second.pendingMatched.map { it.existingId })
+        assertEquals(listOf(5), second.pendingInserted.map { it.screenIndex })
+    }
+
+    @Test
+    fun partialEdgeBubbleCanShiftLessThanItsUnclippedNeighbours() {
+        val pending = listOf(
+            ex(1, "꽃시장에 가는 길", 1000.0),
+            ex(2, "선물을 고르는 중", 2000.0),
+            ex(3, "오늘은 장미로 할게요", 3000.0),
+        )
+        val moved = listOf(sc(0, "꽃시장에 가는 길", 930), sc(1, "선물을 고르는 중", 1090), sc(2, "오늘은 장미로 할게요", 1220))
+        val plan = TimelineOrderer.planStrict(
+            emptyList(), mapOf(8L to pending), moved, emptyList(), 9L,
+            previousCenters = mapOf(1L to 820, 2L to 980, 3L to 1140),
+        )
+        assertEquals(listOf(1L, 2L, 3L), plan.pendingMatched.map { it.existingId })
+        assertTrue(plan.pendingInserted.isEmpty())
+    }
+
+    @Test
+    fun oneRecentEdgeMatchCanContinueAPendingRunButNotOnLaughterAlone() {
+        fun scroll(previous: String, current: String) = TimelineOrderer.planStrict(
+            emptyList(),
+            mapOf(10L to listOf(
+                ex(1, previous, 1000.0).copy(pendingBeforeDate = "2026-05-08"),
+                ex(2, "이제 집에 갑니다", 2000.0).copy(pendingBeforeDate = "2026-05-08"),
+            )),
+            listOf(sc(0, "기차가 도착했어", 500), sc(1, current, 850)), emptyList(), 11L,
+            previousCenters = mapOf(1L to 550, 2L to 900),
+        )
+        val jump = scroll("ㅋㅋㅋ", "ㅋㅋㅋ")
+        assertEquals(11L, jump.targetPendingBatchId)
+        assertEquals(2, jump.pendingInserted.size)
+        val continued = scroll("기다려!", "기다려")
+        assertEquals(10L, continued.targetPendingBatchId)
+        assertEquals("2026-05-08", continued.pendingBeforeDate)
+        assertEquals(listOf(1L), continued.pendingMatched.map { it.existingId })
+        assertTrue(continued.verifiedInserted.isEmpty())
+    }
+
+    @Test
+    fun promotionReusesTheFrameAlignmentIncludingTiedAndMissingClocks() {
+        val day = "2026-04-12"
+        val batch = listOf(
+            ex(1, "주말나들이갈거야", 1000.0, timeMin = 2),
+            ex(2, "한강에서 만나요", 2000.0, timeMin = 2),
+            ex(3, "ㅋㅋㅋ", 3000.0),
+            ex(4, "돗자리 챙겨 올게", 4000.0, timeMin = 4),
+        )
+        val scanned = listOf(
+            sc(0, "비가 그쳤어요", 210, 2),
+            sc(1, "주말나둘이갈거야", 360),
+            sc(2, "한강에서 만나요", 510, 2),
+            sc(3, "ㅋㅋㅋ", 660),
+        )
+        val plan = TimelineOrderer.planStrict(
+            emptyList(), mapOf(51L to batch), scanned, listOf(100 to day), 52L,
+            previousCenters = mapOf(1L to 180, 2L to 330, 3L to 480, 4L to 630),
+        )
+        val inserted = plan.verifiedInserted.map { p ->
+            ex(10L + p.screenIndex, scanned[p.screenIndex].normalizedText, p.orderRank, day, true, p.sentTimeMin)
+        }
+        val join = plan.batchesToPromote.single()
+        val merged = TimelineOrderer.planBatchPromotion(
+            inserted, batch, join.resolvedDate, join.linkedIds(inserted.map { it.id }.toLongArray()),
+        )
+        assertEquals(listOf(10L, 11L, 12L, 13L, 4L), merged.orderedIds)
+        assertEquals(listOf(1L, 2L, 3L), merged.duplicateBatchIds)
+        assertEquals(2, inserted[1].sentTimeMin)
+    }
+
+    @Test
+    fun aShortSignOffAtTheLiveTailNeedsCorroborationBeforeDatingTheNextPage() {
         // 15 morning verified messages on 2026-12-20 ending with short sign-off "ㅂㅂ"
         val verified = (1..14).map { idx ->
             ex(idx.toLong(), "아침 메시지 번호 $idx", idx * 1000.0, "2026-12-20", true, 9 * 60 + idx)
@@ -310,11 +554,17 @@ class ArtistAndTimelineTest {
             sc(3, "난 방금 연습 끝남", 600, 15 * 60 + 12),
         )
         val plan = TimelineOrderer.planStrict(verified, emptyMap(), afternoonScreen, emptyList(), nextNewBatchId = 888L)
-        assertEquals(1, plan.verifiedMatched.size)
-        assertEquals(3, plan.verifiedInserted.size)
-        assertTrue(plan.verifiedInserted.all { it.sentDate == "2026-12-20" && it.dateConfirmed })
-        assertNull(plan.targetPendingBatchId)
-        assertTrue(plan.pendingInserted.isEmpty())
+        assertTrue(plan.verifiedMatched.isEmpty())
+        assertTrue(plan.verifiedInserted.isEmpty())
+        assertEquals(4, plan.pendingInserted.size)
+
+        val overlap = listOf(sc(0, "아침 메시지 번호 14", 40, 9 * 60 + 14)) +
+            afternoonScreen.map { it.copy(index = it.index + 1) }
+        val confirmed = TimelineOrderer.planStrict(verified, emptyMap(), overlap, emptyList(), 889L)
+        assertEquals(listOf(14L, 15L), confirmed.verifiedMatched.map { it.existingId })
+        assertEquals(3, confirmed.verifiedInserted.size)
+        assertTrue(confirmed.verifiedInserted.all { it.sentDate == "2026-12-20" && it.dateConfirmed })
+        assertNull(confirmed.targetPendingBatchId)
     }
 
     @Test
@@ -331,7 +581,48 @@ class ArtistAndTimelineTest {
         val plan = TimelineOrderer.planStrict(verified, emptyMap(), screen, emptyList(), nextNewBatchId = 777L)
         assertEquals(2, plan.verifiedInserted.size)
         assertTrue(plan.verifiedInserted.all { it.sentDate == "2026-12-20" && it.dateConfirmed })
+        assertNull(plan.verifiedInserted.first().sentTimeMin)
         assertNull(plan.targetPendingBatchId)
+    }
+
+    @Test
+    fun laterClocksCanDisproveAStaleReactionClockWithoutReorderingBubbles() {
+        val day = "2026-05-02"
+        val stored = listOf(
+            ex(1, "곧 도착할 거예요", 1000.0, day),
+            ex(2, "ㅋㅋㅋ", 2000.0, day, timeMin = 21),
+            ex(3, "다음에 또 만나요", 3000.0, day, timeMin = 370),
+        )
+        val page = listOf(
+            sc(0, "곧 도착할 거예요", 260, 369),
+            sc(1, "ㅋㅋㅋ", 410),
+            sc(2, "다음에 또 만나요", 560, 370),
+        )
+        val plan = TimelineOrderer.planStrict(stored, emptyMap(), page, emptyList(), 31L)
+        assertEquals(listOf(1L, 2L, 3L), plan.verifiedMatched.map { it.existingId })
+        assertEquals(listOf(369, null, 370), plan.verifiedMatched.map { it.updatedSentTimeMin })
+        assertTrue(plan.verifiedMatched[1].metadataChanged)
+
+        val corrected = page.toMutableList().also { it[1] = it[1].copy(sentTimeMin = 369) }
+        val fresh = TimelineOrderer.planStrict(
+            stored, emptyMap(), corrected, emptyList(), 32L, mapOf(1L to 180, 2L to 330, 3L to 480),
+        )
+        assertEquals(listOf(369, 369, 370), fresh.verifiedMatched.map { it.updatedSentTimeMin })
+        assertTrue(fresh.verifiedInserted.isEmpty())
+    }
+
+    @Test
+    fun offscreenClockStillBoundsANewReadingAtThePageEdge() {
+        val pending = listOf(
+            ex(1, "여기 모여 주세요", 1000.0, timeMin = 26),
+            ex(2, "ㅎㅎ", 2000.0),
+            ex(3, "같이 걸어갈까요", 3000.0),
+            ex(4, "잠깐만 기다려요", 4000.0, timeMin = 33),
+        )
+        val edge = listOf(sc(0, "여기 모여 주세요", 410), sc(1, "ㅎㅎ", 560, 419))
+        val plan = TimelineOrderer.planStrict(emptyList(), mapOf(91L to pending), edge, emptyList(), 92L)
+        assertEquals(listOf(26, null), plan.pendingMatched.map { it.updatedSentTimeMin })
+        assertTrue(plan.pendingInserted.isEmpty())
     }
 
     @Test
@@ -357,6 +648,19 @@ class ArtistAndTimelineTest {
         )
         val dups = TimelineOrderer.findDuplicateMessageIds(nodes)
         assertTrue(dups.isEmpty())
+    }
+
+    @Test
+    fun sameMinuteReactionsSurviveCleanupAndManualDateAssignment() {
+        val day = "2026-01-03"
+        val laughs = DedupeCandidate(1L, hash("ㅋㅋㅋ"), "ㅋㅋㅋ", "ㅋㅋㅋ", "", "", day, true, 15)
+        val rows = listOf(laughs, laughs.copy(id = 2), laughs.copy(id = 3, sentTimeMin = null))
+        assertTrue(TimelineOrderer.findDuplicateMessageIds(rows).isEmpty())
+        val existing = listOf(ex(1, "ㅋㅋㅋ", 1000.0, day, timeMin = 15))
+        val batch = listOf(ex(2, "ㅋㅋㅋ", 1000.0, timeMin = 15), ex(3, "ㅋㅋㅋ", 2000.0))
+        val manual = TimelineOrderer.planBatchPromotion(existing, batch, day)
+        assertEquals(listOf(1L, 2L, 3L), manual.orderedIds)
+        assertTrue(manual.duplicateBatchIds.isEmpty())
     }
 
     @Test
@@ -400,5 +704,82 @@ class ArtistAndTimelineTest {
         assertNull(KoreanOcrEngine.parseDateDivider("2027年01月05日", today))
         // Valid matching date
         assertEquals("2026-12-19", KoreanOcrEngine.parseDateDivider("2026년 12월 19일 토요일", today))
+        // Stale past-year OCR misread without weekday checksum -> must reject (prevents 2020-02-22 / 2020-02-05)
+        assertNull(KoreanOcrEngine.parseDateDivider("2020年02月22日", today))
+        // Truncated CJK day missing `日` or washed-out 2nd digit leaving space (`2026年12月2 日` from `20日`) -> must reject
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月1", today))
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月2 日", today))
+        // Garbled weekday char after `星期` -> must reject and wait for clean frame
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月19日星期太", today))
+    }
+
+    @Test
+    fun bubbleTrackerResolvesOcrFlickerViaConsensusWithoutMergingSameScreenRepeats() {
+        val tracker = BubbleTracker()
+        val f1Obs = listOf(
+            TrackObservation(0, centerY = 300, height = 80, sourceText = "ㅋㅋㅋ 너무 재미있어...", normalizedText = "ㅋㅋㅋ 너무 재미있어...", replyToText = "", sentTimeMin = 2, clipped = true, isQuoteCard = false),
+            TrackObservation(1, centerY = 450, height = 70, sourceText = "ㅋㅋㅋ", normalizedText = "ㅋㅋㅋ", replyToText = "", sentTimeMin = 2, clipped = false, isQuoteCard = false),
+            TrackObservation(2, centerY = 600, height = 70, sourceText = "ㅋㅋㅋ", normalizedText = "ㅋㅋㅋ", replyToText = "", sentTimeMin = 2, clipped = false, isQuoteCard = false),
+        )
+        val r1 = tracker.trackFrame(1L, 1_000L, f1Obs)
+        assertEquals(3, r1.trackIds.distinct().size)
+        tracker.bindRowIds(
+            r1.trackIds,
+            longArrayOf(101L, 102L, 103L),
+            r1.consensus.map { it.sourceText },
+            r1.consensus.map { it.normalizedText },
+        )
+
+        // Frame 2 scrolls down by +140px; bubble 0 is now unclipped with 2-char OCR variant ("넘" vs "너무")
+        val f2Obs = listOf(
+            TrackObservation(0, centerY = 440, height = 96, sourceText = "ㅋㅋㅋ 넘 재미있어...", normalizedText = "ㅋㅋㅋ 넘 재미있어...", replyToText = "", sentTimeMin = 2, clipped = false, isQuoteCard = false),
+            TrackObservation(1, centerY = 590, height = 70, sourceText = "ㅋㅋㅋ", normalizedText = "ㅋㅋㅋ", replyToText = "", sentTimeMin = 2, clipped = false, isQuoteCard = false),
+            TrackObservation(2, centerY = 740, height = 70, sourceText = "ㅋㅋㅋ", normalizedText = "ㅋㅋㅋ", replyToText = "", sentTimeMin = 2, clipped = false, isQuoteCard = false),
+        )
+        val r2 = tracker.trackFrame(1L, 1_110L, f2Obs)
+        assertEquals(mapOf(0 to 101L, 1 to 102L, 2 to 103L), r2.linkedRowIds)
+        // Unclipped consensus overrides clipped frame 1 text and emits an in-place DB upgrade
+        assertEquals("ㅋㅋㅋ 넘 재미있어...", r2.consensus[0].sourceText)
+        assertEquals(1, r2.upgrades.size)
+        assertEquals(101L, r2.upgrades[0].dbRowId)
+        assertEquals("ㅋㅋㅋ 넘 재미있어...", r2.upgrades[0].sourceText)
+    }
+
+    @Test
+    fun ocrHourDigitTypoInEveningDoesNotSplitPendingBatchAtMidnight() {
+        // 21:21 -> 11:24 (1-digit OCR typo for 21:24) -> 21:24 -> 21:29 must remain ONE contiguous run
+        val screen = listOf(
+            sc(0, "오늘 저녁 메뉴 추천해줘", 260, 21 * 60 + 21),
+            sc(1, "따뜻한 국물이 먹고싶어", 420, 11 * 60 + 24),
+            sc(2, "집 근처 식당 가볼까", 580, 21 * 60 + 24),
+            sc(3, "같이 산책하고 돌아오자", 740, 21 * 60 + 29),
+        )
+        val plan = TimelineOrderer.planStrict(emptyList(), emptyMap(), screen, emptyList(), nextNewBatchId = 500L)
+        assertEquals(1, plan.pendingBatches.size)
+        assertEquals(4, plan.pendingBatches.single().inserted.size)
+    }
+
+    @Test
+    fun fuzzyCoreMatchOnLongSentenceStillPromotesPendingBatchWhenDividerAppears() {
+        val batch = listOf(
+            ex(1L, "따뜻한 커피가 제일 좋아", 1000.0, timeMin = 6 * 60 + 50),
+            ex(2L, "아침에 일찍 일어나야해", 2000.0, timeMin = 6 * 60 + 59),
+        )
+        // Next frame hits date divider with 1-char OCR variant
+        val screen = listOf(
+            sc(0, "따뜻한 커피가 제임 좋아", 340, 6 * 60 + 50),
+            sc(1, "아침에 일찍 일어나야해", 500, 6 * 60 + 59),
+        )
+        val plan = TimelineOrderer.planStrict(
+            verified = emptyList(),
+            pendingByBatch = mapOf(77L to batch),
+            screen = screen,
+            dateDividers = listOf(180 to "2026-12-20"),
+            nextNewBatchId = 78L,
+            trackedLinks = mapOf(0 to 1L, 1 to 2L),
+        )
+        assertEquals(1, plan.batchesToPromote.size)
+        assertEquals("2026-12-20", plan.batchesToPromote.single().resolvedDate)
+        assertTrue(plan.pendingBatches.isEmpty())
     }
 }

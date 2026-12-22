@@ -53,7 +53,7 @@ object OcrLineCleaner {
         if (token.isEmpty()) return false
 
         // Pure punctuation / emoticon / Hangul laughter
-        if (token.all { it in 'ㅋ'..'ㅎ' || it in 'ㅠ'..'ㅜ' }) return false
+        if (token.all { it in "ㅋㅎㅠㅜ" }) return false
 
         var hangulCount = 0
         var latinUpper = 0

@@ -21,7 +21,7 @@
 | 模組 | 關鍵設計與解決的痛點 |
 | :--- | :--- |
 | **本機視覺偵測與無閃爍原地覆蓋** | Android 端以純 Kotlin BFS 氣泡分割（免塞 OpenCV）搭配 **100% 不透明獨立氣泡視窗池**（避開 Android 12+ `FLAG_NOT_TOUCHABLE` 強制 0.80 半透明殘影）；4 級防重疊排版引擎（向右借寬 → 溫和縮字 → 避障間距 → 溢位標記）；本機保留彩色 Emoji 小圖。 |
-| **多輪語境與嚴格模式時間軸引擎** | Room SQLite v3 本地持久化；以頂部標題列視覺雜湊快取（0ms）自動分房並隔離不同對話室上下文；以 **DP 單調錨點拼接 ＋ Fractional Indexing (`orderRank`) ＋ 日期線／`HH:mm` 批次 OCR** 重建真實發送順序。嚴格模式下未見日期線且未接上正式錨點的跳頁翻閱先歸入 `pendingBatchId` 待校正批次（滑到日期線自動歸位，或於 Bottom Sheet 多選一鍵校正）；內建 **極速純掃描（Burst Capture）＋ 銜接震動煞車 ＋ 背景每 18 則大包裝批次翻譯**，並支援自動匯出 JSON 至 `Download/ContextLens/`。 |
+| **多輪語境與嚴格模式時間軸引擎** | Room SQLite v4 本地持久化；以頂部標題列視覺雜湊快取（0ms）自動分房並隔離不同對話室上下文；以 **跨幀位置與 DP 單調錨點拼接 ＋ Fractional Indexing (`orderRank`) ＋ 日期線／`HH:mm` 批次 OCR** 重建發送順序。日期線上方只記錄日期上限，無法確定日期的訊息留在 `pendingBatchId` 待校正批次（有可靠重疊時分段歸位，或於 Bottom Sheet 多選一鍵校正）；內建 **極速純掃描（Burst Capture）＋ 銜接震動煞車 ＋ 背景每 18 則大包裝批次翻譯**，並支援自動匯出 JSON 至 `Download/ContextLens/`。 |
 | **鍵盤感知雙向回覆助手** | 結合 1px 非搶焦點 `WindowInsets` 探針與 180px 視覺鍵盤偵測；開啟軟鍵盤自動暫停翻譯，點紫色懸浮球懶載入離線中文 ML Kit OCR 讀取輸入框（自動濾除彩色閃爍游標），結合該對話室近期脈絡產出「禮貌敬語／親切半語」供一鍵複製貼上。 |
 | **延遲／成本優化與自動化 Eval CI** | Room SQLite LRU 雜湊快取、複雜度智慧 `ModelRouter`、靜態 System Prompt（最大化 DeepSeek KV Prefix Cache）、SSE 串流逐則渲染、批次拼圖 OCR、可熱更新 JSON 詞彙庫＋正則語氣標準化；GitHub Actions CI 自動執行 Python／Android 單元測試、120 條離線回歸 Eval 與 Debug APK 編譯。 |
 

@@ -45,6 +45,102 @@ enum class RouteTier(val wireName: String, val badgeLabel: String) {
     STRONG("strong", "Strong"),
 }
 
+@Serializable
+enum class ApiProtocol(val label: String) {
+    OPENAI("OpenAI 相容"),
+    ANTHROPIC("Anthropic"),
+    GEMINI("Gemini"),
+}
+
+data class ProviderPreset(
+    val id: String,
+    val label: String,
+    val protocol: ApiProtocol,
+    val defaultEndpoint: String,
+    val defaultModel: String,
+)
+
+@Serializable
+data class ApiKeyProfile(
+    val id: String,
+    val label: String,
+    val providerId: String = "deepseek",
+    val protocol: ApiProtocol = ApiProtocol.OPENAI,
+    val endpoint: String = RuntimeSettings.DEFAULT_BASE_URL,
+    val apiKey: String = "",
+    val model: String = "",
+)
+
+object ProviderPresets {
+    val ALL: List<ProviderPreset> = listOf(
+        ProviderPreset(
+            id = "deepseek",
+            label = "DeepSeek",
+            protocol = ApiProtocol.OPENAI,
+            defaultEndpoint = "https://api.deepseek.com/chat/completions",
+            defaultModel = "deepseek-flash",
+        ),
+        ProviderPreset(
+            id = "qwen_intl",
+            label = "Qwen 國際 (DashScope)",
+            protocol = ApiProtocol.OPENAI,
+            defaultEndpoint = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions",
+            defaultModel = "qwen3.8-flash",
+        ),
+        ProviderPreset(
+            id = "qwen",
+            label = "Qwen 中國 (DashScope)",
+            protocol = ApiProtocol.OPENAI,
+            defaultEndpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            defaultModel = "qwen3.8-flash",
+        ),
+        ProviderPreset(
+            id = "gemini",
+            label = "Google Gemini",
+            protocol = ApiProtocol.GEMINI,
+            defaultEndpoint = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            defaultModel = "gemini-3.5-flash-lite",
+        ),
+        ProviderPreset(
+            id = "openai",
+            label = "OpenAI / ChatGPT",
+            protocol = ApiProtocol.OPENAI,
+            defaultEndpoint = "https://api.openai.com/v1/chat/completions",
+            defaultModel = "gpt-4o-mini",
+        ),
+        ProviderPreset(
+            id = "kimi",
+            label = "Kimi (Moonshot)",
+            protocol = ApiProtocol.OPENAI,
+            defaultEndpoint = "https://api.moonshot.cn/v1/chat/completions",
+            defaultModel = "moonshot-v1-8k",
+        ),
+        ProviderPreset(
+            id = "anthropic",
+            label = "Anthropic Claude",
+            protocol = ApiProtocol.ANTHROPIC,
+            defaultEndpoint = "https://api.anthropic.com/v1/messages",
+            defaultModel = "claude-3-5-haiku-latest",
+        ),
+        ProviderPreset(
+            id = "fugu",
+            label = "Fugu",
+            protocol = ApiProtocol.OPENAI,
+            defaultEndpoint = "",
+            defaultModel = "",
+        ),
+        ProviderPreset(
+            id = "custom",
+            label = "Custom",
+            protocol = ApiProtocol.OPENAI,
+            defaultEndpoint = "",
+            defaultModel = "",
+        ),
+    )
+
+    fun find(id: String): ProviderPreset = ALL.firstOrNull { it.id == id } ?: ALL.last()
+}
+
 data class RouteDecision(
     val tier: RouteTier,
     val model: String,
@@ -214,6 +310,8 @@ data class PlacedBubble(
 
 data class RuntimeSettings(
     val apiKey: String = "",
+    val apiProfiles: List<ApiKeyProfile> = emptyList(),
+    val activeApiProfileId: String = "",
     val apiBaseUrl: String = DEFAULT_BASE_URL,
     val targetLanguage: String = "繁體中文（書面語）",
     val userNickname: String = "",
@@ -227,10 +325,31 @@ data class RuntimeSettings(
     val enableHashCache: Boolean = true,
     val preserveEmojis: Boolean = true,
     val requireHangul: Boolean = true,
+    val recordIncludeOverlays: Boolean = false,
     val contextWindowSize: Int = 14,
     val displayMode: OverlayDisplayMode = OverlayDisplayMode.OVERLAY,
     val activeGlossaryId: String = "korean_casual_v1",
 ) {
+    /** Returns the single user-selected active API profile (never silently falls back to another key). */
+    fun activeProfile(): ApiKeyProfile? {
+        if (apiProfiles.isNotEmpty()) {
+            val selected = apiProfiles.firstOrNull { it.id == activeApiProfileId } ?: apiProfiles.first()
+            return selected.takeIf { it.apiKey.trim().isNotEmpty() }
+        }
+        val legacyKey = apiKey.trim()
+        if (legacyKey.isEmpty()) return null
+        return ApiKeyProfile(
+            id = "legacy",
+            label = "DeepSeek",
+            providerId = "deepseek",
+            protocol = ApiProtocol.OPENAI,
+            endpoint = apiBaseUrl.trim().ifEmpty { DEFAULT_BASE_URL },
+            apiKey = legacyKey,
+        )
+    }
+
+    val hasAnyApiKey: Boolean get() = activeProfile() != null
+
     companion object {
         const val DEFAULT_BASE_URL = "https://api.deepseek.com"
         const val DEFAULT_MODEL = "deepseek-flash"
@@ -242,6 +361,7 @@ data class OverlaySnapshot(
     val isPaused: Boolean = false,
     val isKeyboardOpen: Boolean = false,
     val isBurstCapturing: Boolean = false,
+    val isScreenRecording: Boolean = false,
     val burstCapturedCount: Int = 0,
     val burstSyncedToExisting: Boolean = false,
     val bgTranslateDone: Int = 0,

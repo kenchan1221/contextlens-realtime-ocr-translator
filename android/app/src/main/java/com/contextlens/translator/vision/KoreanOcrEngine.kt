@@ -140,6 +140,11 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
         val cacheKeys = arrayOfNulls<String>(bubbles.size)
         for (i in bubbles.indices) {
             val b = bubbles[i]
+            // The visual hash covers the bubble, not the clock outside it. Identical
+            // reactions can have completely different clocks, even on the same screen.
+            if (!b.isQuoteCard && b.alignment == BubbleAlignment.LEFT && !b.clippedBottom) {
+                prepareTimestampBitmap(frame, b.bbox)?.let { tasks.add(CropTask(i, 3, it)) }
+            }
             val key = if (b.visualHash.isNotEmpty()) "${b.visualHash}:${if (b.isQuoteCard) 'q' else 'b'}" else ""
             cacheKeys[i] = key
             if (key.isNotEmpty()) {
@@ -183,11 +188,6 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                     emojiRects = emptyList(),
                     boostContrast = true,
                 )?.let { tasks.add(CropTask(i, 2, it)) }
-            }
-
-            // Stitch each main left bubble's side `HH:mm` timestamp into the same batch strip
-            if (!b.isQuoteCard && b.alignment == BubbleAlignment.LEFT && !b.clippedBottom) {
-                prepareTimestampBitmap(frame, b.bbox)?.let { tasks.add(CropTask(i, 3, it)) }
             }
         }
 
@@ -261,9 +261,12 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                         } else {
                             MULTI_SPACE_RE.replace(orderedLines.joinToString(" "), " ").trim()
                         }
-                        // Fallback to isolated crop only if NO lines were detected at all (don't re-OCR dropped gibberish)
-                        rawOut[cursor + k] = if (orderedLines.isEmpty() && kind == 0) {
-                            OcrLineCleaner.cleanJoinedText(runRecognizerJoined(tasks[cursor + k].bitmap))
+                        val task = tasks[cursor + k]
+                        val retryReaction = kind == 0 && bubbles[task.itemIdx].isCompactBody() &&
+                            !containsHangul(cleaned) && !isVoiceNoteText(cleaned)
+                        rawOut[cursor + k] = if (kind == 0 && (orderedLines.isEmpty() || retryReaction)) {
+                            val isolated = OcrLineCleaner.cleanJoinedText(runRecognizerJoined(task.bitmap))
+                            if (orderedLines.isEmpty() || REACTION_RE.matches(isolated)) isolated else cleaned
                         } else {
                             cleaned
                         }
@@ -292,9 +295,9 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
         }
 
         for (i in bubbles.indices) {
-            if (results[i] != null) continue
             val b = bubbles[i]
-            val res = if (b.isQuoteCard) {
+            val cached = results[i]
+            val content = cached ?: if (b.isQuoteCard) {
                 val hdr = if (i in pairedQuoteIndices && b.quoteRect != null) {
                     "ARTIST的回覆"
                 } else {
@@ -311,13 +314,14 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                     bodyText = bodies[i].orEmpty(),
                     replyToText = stripReplyHeader(replies[i].orEmpty()),
                     quoteHeaderText = "",
-                    sentTimeMin = timestamps[i],
                 )
             }
-            results[i] = res
+            results[i] = content.copy(sentTimeMin = timestamps[i])
             val key = cacheKeys[i].orEmpty()
-            if (key.isNotEmpty()) {
-                synchronized(cacheLock) { cache[key] = res }
+            if (cached == null && key.isNotEmpty() && content.bodyText.isNotBlank() &&
+                (!b.isCompactBody() || containsHangul(content.bodyText))
+            ) {
+                synchronized(cacheLock) { cache[key] = content }
             }
         }
         val parsedDividers = mutableListOf<Pair<Int, String>>()
@@ -349,16 +353,19 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
         return BatchOcrOutput(results.map { it ?: OcrBubbleResult("") }, parsedDividers)
     }
 
+    private fun DetectedBubble.isCompactBody(): Boolean =
+        !isQuoteCard && !clippedTop && !clippedBottom && bodyRect.w <= bodyRect.h * 2
+
     private fun prepareTimestampBitmap(frame: Bitmap, bubbleRect: BoxRect): Bitmap? {
         val x0 = bubbleRect.right + max(4, (frame.width * 0.008f).toInt())
         val x1 = min(frame.width, bubbleRect.right + (frame.width * 0.165f).toInt())
         val y0 = max(0, bubbleRect.bottom - (frame.width * 0.044f).toInt())
         val y1 = min(frame.height, bubbleRect.bottom + (frame.width * 0.016f).toInt())
         if (x1 - x0 < 18 || y1 - y0 < 10) return null
-        return prepareContrastStripBitmap(frame, BoxRect.fromLtrb(x0, y0, x1, y1), targetH = 66f)
+        return prepareContrastStripBitmap(frame, BoxRect.fromLtrb(x0, y0, x1, y1), targetH = 66f, sparse = true)
     }
 
-    private fun prepareContrastStripBitmap(frame: Bitmap, region: BoxRect, targetH: Float): Bitmap? {
+    private fun prepareContrastStripBitmap(frame: Bitmap, region: BoxRect, targetH: Float, sparse: Boolean = false): Bitmap? {
         val x0 = region.left.coerceIn(0, frame.width - 1)
         val y0 = region.top.coerceIn(0, frame.height - 1)
         val w = region.w.coerceIn(1, frame.width - x0)
@@ -385,14 +392,15 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             return 255
         }
         val med = pct(0.50f)
-        val p10 = pct(0.10f)
-        val p92 = pct(0.92f)
-        if (p92 - p10 < 16) return null // flat/blank patch, skip OCR
+        // Thin HH:mm strokes often cover less than 8% of the side crop.
+        val low = pct(if (sparse) 0.03f else 0.10f)
+        val high = pct(if (sparse) 0.97f else 0.92f)
+        if (high - low < 16) return null // flat/blank patch, skip OCR
 
         val invert = med < 145
-        val span = max(1f, (p92 - p10).toFloat())
+        val span = (high - low).toFloat()
         for (i in px.indices) {
-            val norm = (((lums[i] - p10) / span) * 255f).roundToInt().coerceIn(0, 255)
+            val norm = (((lums[i] - low) / span) * 255f).roundToInt().coerceIn(0, 255)
             val v = if (invert) 255 - norm else norm
             px[i] = Color.rgb(v, v, v)
         }
@@ -587,7 +595,11 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
         }
 
         // Upscale tiny short bubbles so ML Kit reads crisp Hangul jamo
-        val scale = if (h < 76) (84f / h).coerceAtMost(2.2f) else 1f
+        val scale = when {
+            w <= 2 * h && h < 144 -> (144f / h).coerceAtMost(3f)
+            h < 76 -> (84f / h).coerceAtMost(2.2f)
+            else -> 1f
+        }
         val paddedW = (w * scale).roundToInt() + pad * 2
         val paddedH = (h * scale).roundToInt() + pad * 2
         val padded = Bitmap.createBitmap(paddedW, paddedH, Bitmap.Config.ARGB_8888)
@@ -669,8 +681,8 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
 
     companion object {
         private val HANGUL_RE = Regex("[\uAC00-\uD7A3\u3130-\u318F\u1100-\u11FF]")
+        private val REACTION_RE = Regex("(?:[ㅋㅎㅠㅜ]\\s*){2,}")
         private val VOICE_NOTE_RE = Regex("^[\\W_▷▶►▸▻•·|｜Il\\s]*\\d{1,2}\\s*[:;.]\\s*\\d{2}[\\W_\\s]*$")
-        private val ONLY_PUNCT_NUM_RE = Regex("^[\\W_\\d\\s]+$")
         private val MULTI_SPACE_RE = Regex("\\s+")
         private val REPLY_HEADER_RE = Regex(
             "^(?:ARTIST(?:\\s*의\\s*답장|的回覆|的回复|[^\\uAC00-\\uD7A3\\u3130-\\u318F\\n]{0,6})?|Reply(?:\\s+from\\s+ARTIST)?|Replied to[^:\\n]*:?|답장)\\s*",
@@ -682,12 +694,16 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             RegexOption.IGNORE_CASE,
         )
         private val TIMESTAMP_RE = Regex(
-            "(?:(오전|오후|AM|PM|上午|下午)\\s*)?([01]?\\d|2[0-3])\\s*[:;.]\\s*([0-5]\\d)(?:\\s*(AM|PM))?(?:\\D|$)",
+            "(?<!\\d)(?:(오전|오후|AM|PM|上午|下午)\\s*)?([01]?\\d|2[0-3])\\s*[:;.]\\s*([0-5]\\d)(?:\\s*(AM|PM))?(?:\\D|$)",
             RegexOption.IGNORE_CASE,
         )
         private val DATE_DIVIDER_RE = Regex(
-            "(20[2-3]\\d)\\D{1,4}(1[0-2]|0?[1-9])\\D{1,4}([12]\\d|3[01]|0?[1-9])(?:\\D|$)"
+            "(20[2-3]\\d)\\s*[년年/\\-.]\\s*(1[0-2]|0?[1-9])\\s*[월月/\\-.]\\s*([12]\\d|3[01]|0?[1-9])(?:[일日.]|(?![\\d])(?:$|\\s))"
         )
+        private val TRUNCATED_CJK_DAY_RE = Regex(
+            "(20[2-3]\\d)\\s*[년年]\\s*(1[0-2]|0?[1-9])\\s*[월月]\\s*([12]\\d|3[01]|0?[1-9])(?!\\d|[일日])"
+        )
+        private val HAS_WEEKDAY_PREFIX_RE = Regex("(?:星期|週|周|요일)")
         private val SHORT_MD_DATE_RE = Regex(
             "(?:^|\\D)(1[0-2]|0?[1-9])\\s*[월月]\\s*([12]\\d|3[01]|0?[1-9])\\s*[일日]?"
         )
@@ -705,6 +721,7 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             var h = m.groupValues[2].toIntOrNull() ?: return null
             val min = m.groupValues[3].toIntOrNull() ?: return null
             val mer = (m.groupValues[1].ifEmpty { m.groupValues[4] }).uppercase()
+            if (mer.isNotEmpty() && h !in 1..12) return null
             if (mer in listOf("PM", "오후", "下午") && h in 1..11) h += 12
             if (mer in listOf("AM", "오전", "上午") && h == 12) h = 0
             return if (h in 0..23 && min in 0..59) h * 60 + min else null
@@ -770,6 +787,12 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
                 }
                 return null
             }
+            // Without a verified weekday checksum, reject stale past-year OCR misreads (e.g. 2026 -> 2020)
+            // except December of last year during January.
+            if (dowHint == null && dt.year < today.year) {
+                val isRecentYearBoundary = today.monthValue == 1 && dt.year == today.year - 1 && dt.monthValue == 12
+                if (!isRecentYearBoundary) return null
+            }
             return dt.toString()
         }
 
@@ -783,6 +806,10 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             if (YESTERDAY_WORD_RE.matches(cleaned)) return today.minusDays(1).toString()
 
             val dowHint = parseDayOfWeekHint(cleaned)
+            // If OCR saw "星期"/"요일" but garbled the weekday char, the divider is washed out -> reject and wait for clean frame
+            if (dowHint == null && HAS_WEEKDAY_PREFIX_RE.containsMatchIn(cleaned)) return null
+            // Reject truncated CJK dates missing `日`/`일` (e.g. "2026年12月1" cut off from "2026年12月19日")
+            if (TRUNCATED_CJK_DAY_RE.containsMatchIn(cleaned)) return null
 
             DATE_DIVIDER_RE.find(cleaned)?.let { m ->
                 val y = m.groupValues[1].toIntOrNull()
@@ -838,7 +865,7 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             val t = text.trim()
             if (t.isEmpty()) return false
             if (isVoiceNoteText(t)) return false
-            if (ONLY_PUNCT_NUM_RE.matches(t)) return false
+            if (t.none { it.isLetter() }) return false
             if (t.equals("ARTIST", ignoreCase = true)) return false
             if (requireHangul && !containsHangul(t)) return false
             return true

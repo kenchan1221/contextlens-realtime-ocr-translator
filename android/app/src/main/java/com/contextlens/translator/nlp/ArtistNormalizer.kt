@@ -77,11 +77,12 @@ object ArtistNormalizer {
         if (keyA.isEmpty() || keyB.isEmpty()) return false
         if (keyA == keyB) return true
         val minLen = min(keyA.length, keyB.length)
-        if (minLen < 4 || abs(keyA.length - keyB.length) > 1) return false
+        if (minLen < 4) return false
         return levenshteinAtMostOne(keyA, keyB)
     }
 
-    private fun levenshteinAtMostOne(a: String, b: String): Boolean {
+    internal fun levenshteinAtMostOne(a: String, b: String): Boolean {
+        if (abs(a.length - b.length) > 1) return false
         var i = 0
         var j = 0
         var edits = 0

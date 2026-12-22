@@ -1,5 +1,7 @@
 package com.contextlens.translator
 
+import com.contextlens.translator.data.ApiKeyProfile
+import com.contextlens.translator.data.ApiProtocol
 import com.contextlens.translator.data.ContextTurn
 import com.contextlens.translator.data.GlossaryPack
 import com.contextlens.translator.data.MatchedTerm
@@ -212,6 +214,108 @@ class DeepSeekClientTest {
             assertTrue(body.contains("망빙"))
             assertFalse(body.contains("image_url"))
             assertFalse(body.contains("inlineData"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun alwaysUsesOnlySelectedProfileAndNeverCallsOtherSavedKeys() = runTest {
+        val okBody = """{"choices":[{"message":{"role":"assistant","content":"{\"translations\":[{\"id\":\"b_01\",\"translation\":\"你好\"}]}"}}]}"""
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(okBody))
+        server.start()
+        try {
+            val client = DeepSeekClient(overrideBaseUrl = server.url("/").toString())
+            val settings = RuntimeSettings(
+                apiProfiles = listOf(
+                    ApiKeyProfile(id = "p_ds", label = "DeepSeek", providerId = "deepseek", protocol = ApiProtocol.OPENAI, endpoint = "https://api.deepseek.com/chat/completions", apiKey = "DS_KEY", model = "deepseek-flash"),
+                    ApiKeyProfile(id = "p_qwen", label = "Qwen", providerId = "qwen", protocol = ApiProtocol.OPENAI, endpoint = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", apiKey = "QWEN_KEY", model = "qwen-plus"),
+                ),
+                activeApiProfileId = "p_qwen",
+            )
+            val route = RouteDecision(RouteTier.LITE, "deepseek-flash", "none", listOf("test"))
+            val items = listOf(TranslationRequestItem("b_01", "안녕", "안녕"))
+
+            val res = client.translateBatch(items, emptyList(), GlossaryPack(), settings, route)
+            assertEquals("你好", res.single().translation)
+            assertEquals("qwen-plus", res.single().modelUsed)
+            val req = server.takeRequest()
+            assertEquals("Bearer QWEN_KEY", req.getHeader("Authorization"))
+            assertTrue(req.body.readUtf8().contains("\"model\":\"qwen-plus\""))
+            assertEquals(1, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun supportsAnthropicMessagesProtocol() = runTest {
+        val anthropicResp = """{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"{\"translations\":[{\"id\":\"b_01\",\"translation\":\"你好\"}]}"}],"stop_reason":"end_turn"}"""
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(anthropicResp))
+        server.start()
+        try {
+            val client = DeepSeekClient(overrideBaseUrl = server.url("/v1/messages").toString())
+            val settings = RuntimeSettings(
+                apiProfiles = listOf(
+                    ApiKeyProfile(
+                        id = "p_claude",
+                        label = "Anthropic Claude",
+                        providerId = "anthropic",
+                        protocol = ApiProtocol.ANTHROPIC,
+                        endpoint = "https://api.anthropic.com/v1/messages",
+                        apiKey = "CLAUDE_KEY",
+                        model = "claude-3-5-haiku-latest",
+                    )
+                ),
+                activeApiProfileId = "p_claude",
+            )
+            val route = RouteDecision(RouteTier.STANDARD, "deepseek-flash", "none", listOf("test"))
+            val res = client.translateBatch(listOf(TranslationRequestItem("b_01", "안녕", "안녕")), emptyList(), GlossaryPack(), settings, route)
+            assertEquals("你好", res.single().translation)
+            val req = server.takeRequest()
+            assertEquals("CLAUDE_KEY", req.getHeader("x-api-key"))
+            assertEquals("2023-06-01", req.getHeader("anthropic-version"))
+            val body = req.body.readUtf8()
+            assertTrue(body.contains("\"model\":\"claude-3-5-haiku-latest\""))
+            assertTrue(body.contains("\"system\":"))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun supportsGoogleGeminiProtocolAndSkipsThoughtParts() = runTest {
+        val geminiResp = """{"candidates":[{"content":{"parts":[{"text":"internal thinking","thought":true},{"text":"{\"translations\":[{\"id\":\"b_01\",\"translation\":\"晚安\"}]}"}]},"finishReason":"STOP"}]}"""
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(geminiResp))
+        server.start()
+        try {
+            val client = DeepSeekClient(overrideBaseUrl = server.url("/v1beta/models/{model}:generateContent").toString())
+            val settings = RuntimeSettings(
+                apiProfiles = listOf(
+                    ApiKeyProfile(
+                        id = "p_gem",
+                        label = "Google Gemini",
+                        providerId = "gemini",
+                        protocol = ApiProtocol.GEMINI,
+                        endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                        apiKey = "GEM_KEY",
+                        model = "gemini-2.5-flash",
+                    )
+                ),
+                activeApiProfileId = "p_gem",
+            )
+            val route = RouteDecision(RouteTier.LITE, "deepseek-flash", "none", listOf("test"))
+            val res = client.translateBatch(listOf(TranslationRequestItem("b_01", "잘자", "잘자")), emptyList(), GlossaryPack(), settings, route)
+            assertEquals("晚安", res.single().translation)
+            val req = server.takeRequest()
+            assertEquals("GEM_KEY", req.getHeader("x-goog-api-key"))
+            assertTrue(req.path.orEmpty().contains("gemini-2.5-flash:generateContent"))
+            val body = req.body.readUtf8()
+            assertTrue(body.contains("\"systemInstruction\""))
+            assertTrue(body.contains("\"contents\""))
         } finally {
             server.shutdown()
         }

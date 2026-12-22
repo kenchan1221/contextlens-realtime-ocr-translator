@@ -173,16 +173,28 @@ interface MessageDao {
     suspend fun updateTimestamp(id: Long, sentDate: String?, dateConfirmed: Boolean, sentTimeMin: Int?)
 
     @Query(
+        "UPDATE messages SET sourceHash = :sourceHash, sourceText = :sourceText, " +
+            "normalizedText = :normalizedText WHERE id = :id"
+    )
+    suspend fun updateOcrConsensus(id: Long, sourceHash: String, sourceText: String, normalizedText: String)
+
+    @Query(
         "UPDATE messages SET sentDate = :newDate, dateConfirmed = 1 " +
             "WHERE sessionId = :sessionId AND pendingBatchId IS NULL AND sentDate = :oldDate"
     )
     suspend fun reassignVerifiedDate(sessionId: Long, oldDate: String, newDate: String): Int
 
     @Query(
-        "UPDATE messages SET pendingBatchId = NULL, sentDate = :sentDate, dateConfirmed = 1, " +
+        "UPDATE messages SET pendingBatchId = NULL, pendingBeforeDate = NULL, sentDate = :sentDate, dateConfirmed = 1, " +
             "orderRank = :orderRank WHERE id = :id"
     )
     suspend fun promoteToVerified(id: Long, sentDate: String, orderRank: Double)
+
+    @Query(
+        "UPDATE messages SET pendingBeforeDate = :beforeDate WHERE sessionId = :sessionId " +
+            "AND pendingBatchId = :batchId AND (pendingBeforeDate IS NULL OR pendingBeforeDate > :beforeDate)"
+    )
+    suspend fun constrainPendingBatch(sessionId: Long, batchId: Long, beforeDate: String)
 
     @Query("UPDATE messages SET pendingBatchId = :targetBatchId, orderRank = :orderRank WHERE id = :id")
     suspend fun movePendingBatch(id: Long, targetBatchId: Long, orderRank: Double)

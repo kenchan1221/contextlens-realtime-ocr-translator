@@ -1,5 +1,7 @@
 package com.contextlens.translator.net
 
+import com.contextlens.translator.data.ApiKeyProfile
+import com.contextlens.translator.data.ApiProtocol
 import com.contextlens.translator.data.ContextTurn
 import com.contextlens.translator.data.GlossaryPack
 import com.contextlens.translator.data.MatchedTerm
@@ -17,6 +19,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -31,6 +34,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.net.URLEncoder
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 
@@ -58,6 +62,181 @@ class DeepSeekClient(
     private val json = Json { ignoreUnknownKeys = true }
     private val modelsWithoutReasoningEffort = Collections.synchronizedSet(hashSetOf<String>())
 
+    internal fun resolveEndpoint(profile: ApiKeyProfile, model: String, settings: RuntimeSettings): String {
+        val raw = (overrideBaseUrl ?: profile.endpoint.ifBlank { settings.apiBaseUrl }).trim().trimEnd('/')
+        return when (profile.protocol) {
+            ApiProtocol.OPENAI -> {
+                val base = raw.ifEmpty { RuntimeSettings.DEFAULT_BASE_URL }
+                if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+            }
+            ApiProtocol.ANTHROPIC -> {
+                val base = raw.ifEmpty { "https://api.anthropic.com/v1/messages" }
+                if (base.endsWith("/messages")) base else "$base/v1/messages"
+            }
+            ApiProtocol.GEMINI -> {
+                val base = raw.ifEmpty { "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent" }
+                val encodedModel = URLEncoder.encode(model, "UTF-8").replace("+", "%20")
+                when {
+                    base.contains("{model}") -> base.replace("{model}", encodedModel)
+                    base.contains("%7Bmodel%7D", ignoreCase = true) ->
+                        base.replace("%7Bmodel%7D", encodedModel, ignoreCase = true)
+                    base.endsWith(":generateContent") -> base
+                    else -> "$base/v1beta/models/$encodedModel:generateContent"
+                }
+            }
+        }
+    }
+
+    private fun buildProtocolRequest(
+        profile: ApiKeyProfile,
+        url: String,
+        model: String,
+        systemInstruction: String,
+        userContent: String,
+        temperature: Double,
+        openaiPayload: JsonObject,
+        useStream: Boolean,
+    ): Request {
+        val builder = Request.Builder()
+            .url(url)
+            .header("Content-Type", "application/json")
+        return when (profile.protocol) {
+            ApiProtocol.OPENAI -> {
+                builder
+                    .header("Accept", if (useStream) "text/event-stream" else "application/json")
+                    .header("Authorization", "Bearer ${profile.apiKey.trim()}")
+                    .post(openaiPayload.toString().toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+            ApiProtocol.ANTHROPIC -> {
+                val body = buildJsonObject {
+                    put("model", model)
+                    put("max_tokens", 2048)
+                    put("temperature", temperature)
+                    put("system", systemInstruction)
+                    putJsonArray("messages") {
+                        add(buildJsonObject {
+                            put("role", "user")
+                            put("content", userContent)
+                        })
+                    }
+                }
+                builder
+                    .header("Accept", "application/json")
+                    .header("x-api-key", profile.apiKey.trim())
+                    .header("anthropic-version", "2023-06-01")
+                    .post(body.toString().toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+            ApiProtocol.GEMINI -> {
+                val body = buildJsonObject {
+                    putJsonObject("systemInstruction") {
+                        putJsonArray("parts") {
+                            add(buildJsonObject { put("text", systemInstruction) })
+                        }
+                    }
+                    putJsonArray("contents") {
+                        add(buildJsonObject {
+                            put("role", "user")
+                            putJsonArray("parts") {
+                                add(buildJsonObject { put("text", userContent) })
+                            }
+                        })
+                    }
+                    putJsonObject("generationConfig") {
+                        put("temperature", temperature)
+                        put("maxOutputTokens", 2048)
+                        put("responseMimeType", "application/json")
+                    }
+                }
+                builder
+                    .header("Accept", "application/json")
+                    .header("x-goog-api-key", profile.apiKey.trim())
+                    .post(body.toString().toRequestBody(JSON_MEDIA))
+                    .build()
+            }
+        }
+    }
+
+    private fun extractProtocolContent(bodyStr: String, protocol: ApiProtocol): String = when (protocol) {
+        ApiProtocol.OPENAI -> extractMessageContent(bodyStr)
+        ApiProtocol.ANTHROPIC -> {
+            val root = runCatching { json.parseToJsonElement(bodyStr).jsonObject }.getOrNull() ?: return ""
+            val arr = root["content"]?.jsonArray ?: return ""
+            arr.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                if (obj["type"]?.jsonPrimitive?.contentOrNull == "text") {
+                    obj["text"]?.jsonPrimitive?.contentOrNull
+                } else null
+            }.joinToString("")
+        }
+        ApiProtocol.GEMINI -> {
+            val root = runCatching { json.parseToJsonElement(bodyStr).jsonObject }.getOrNull() ?: return ""
+            val cand = root["candidates"]?.jsonArray?.firstOrNull() as? JsonObject ?: return ""
+            val parts = cand["content"]?.jsonObject?.get("parts")?.jsonArray ?: return ""
+            parts.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                if (obj["thought"]?.jsonPrimitive?.booleanOrNull == true) return@mapNotNull null
+                obj["text"]?.jsonPrimitive?.contentOrNull
+            }.joinToString("")
+        }
+    }
+
+    /** Lightweight 1-call connectivity check for the API Profile editor dialog. */
+    suspend fun testConnection(
+        profile: ApiKeyProfile,
+        settings: RuntimeSettings,
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (profile.apiKey.trim().isEmpty()) return@withContext false to "請先填入 API Key"
+        val model = profile.model.trim().ifEmpty { settings.standardModel.trim().ifEmpty { RuntimeSettings.DEFAULT_MODEL } }
+        val url = resolveEndpoint(profile, model, settings)
+        val openaiPayload = buildJsonObject {
+            put("model", model)
+            put("stream", false)
+            put("max_tokens", 16)
+            put("temperature", 0.0)
+            putJsonArray("messages") {
+                add(buildJsonObject { put("role", "system"); put("content", "Reply with OK.") })
+                add(buildJsonObject { put("role", "user"); put("content", "ping") })
+            }
+        }
+        val req = buildProtocolRequest(
+            profile = profile,
+            url = url,
+            model = model,
+            systemInstruction = "Reply with OK.",
+            userContent = "ping",
+            temperature = 0.0,
+            openaiPayload = openaiPayload,
+            useStream = false,
+        )
+        val startNs = System.nanoTime()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val ms = (System.nanoTime() - startNs) / 1_000_000L
+                val bodyStr = resp.body?.string().orEmpty()
+                if (resp.isSuccessful) {
+                    val txt = extractProtocolContent(bodyStr, profile.protocol).trim()
+                    if (txt.isNotEmpty()) {
+                        true to "✓ 連線成功（${ms}ms · $model）"
+                    } else {
+                        false to "HTTP 200 但回傳內容為空"
+                    }
+                } else {
+                    val msg = extractErrorMessage(bodyStr)
+                    val hint = if (resp.code in listOf(401, 403) && url.contains("dashscope.aliyuncs.com")) {
+                        "（若為海外／香港阿里雲帳號，請改選「Qwen 國際」）"
+                    } else if (resp.code in listOf(401, 403) && url.contains("dashscope-intl.aliyuncs.com")) {
+                        "（若為中國大陸阿里雲帳號，請改選「Qwen 中國」）"
+                    } else ""
+                    false to "HTTP ${resp.code}: ${msg.take(120)}$hint"
+                }
+            }
+        } catch (e: Exception) {
+            false to "連線失敗：${e.javaClass.simpleName} (${e.message?.take(80).orEmpty()})"
+        }
+    }
+
     suspend fun translateBatch(
         items: List<TranslationRequestItem>,
         contextWindow: List<ContextTurn>,
@@ -68,27 +247,35 @@ class DeepSeekClient(
         onPartial: (suspend (TranslationResult) -> Unit)? = null,
     ): List<TranslationResult> = withContext(Dispatchers.IO) {
         if (items.isEmpty()) return@withContext emptyList()
-        val apiKey = settings.apiKey.trim()
-        if (apiKey.isEmpty()) throw DeepSeekApiException("尚未設定 DEEPSEEK_API_KEY")
+        val profile = settings.activeProfile()
+            ?: throw DeepSeekApiException("尚未設定 API Key，請先到「設定」新增並選取一組金鑰")
 
-        val base = (overrideBaseUrl ?: settings.apiBaseUrl).trim().trimEnd('/')
-            .ifEmpty { RuntimeSettings.DEFAULT_BASE_URL }
-        val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
-        val useStream = onPartial != null
+        val effectiveModel = profile.model.trim().ifEmpty { route.model }
+        val effectiveRoute = route.copy(model = effectiveModel)
+        val url = resolveEndpoint(profile, effectiveModel, settings)
+        val useStream = onPartial != null && profile.protocol == ApiProtocol.OPENAI
         val reqById = items.associateBy { it.id }
         val startNs = System.nanoTime()
         var lastError: Exception? = null
 
         for (attempt in 0..maxRetries) {
-            val useEffort = route.reasoningEffort != null && route.model !in modelsWithoutReasoningEffort
-            val payload = buildPayload(items, contextWindow, glossary, settings, route, useEffort, useStream)
-            val req = Request.Builder()
-                .url(url)
-                .header("Content-Type", "application/json")
-                .header("Accept", if (useStream) "text/event-stream" else "application/json")
-                .header("Authorization", "Bearer $apiKey")
-                .post(payload.toString().toRequestBody(JSON_MEDIA))
-                .build()
+            val useEffort = profile.protocol == ApiProtocol.OPENAI &&
+                profile.providerId == "deepseek" &&
+                effectiveRoute.reasoningEffort != null &&
+                effectiveModel !in modelsWithoutReasoningEffort
+            val payload = buildPayload(items, contextWindow, glossary, settings, effectiveRoute, useEffort, useStream)
+            val sysText = buildSystemInstruction(glossary, settings)
+            val userText = payload["messages"]?.jsonArray?.getOrNull(1)?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val req = buildProtocolRequest(
+                profile = profile,
+                url = url,
+                model = effectiveModel,
+                systemInstruction = sysText,
+                userContent = userText,
+                temperature = 0.2,
+                openaiPayload = payload,
+                useStream = useStream,
+            )
 
             var shouldRetry = false
             var retryDelayMs = 0L
@@ -144,13 +331,13 @@ class DeepSeekClient(
                         } else {
                             val bodyStr = body.string()
                             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                            val rawText = extractMessageContent(bodyStr)
+                            val rawText = extractProtocolContent(bodyStr, profile.protocol)
                             if (rawText.isBlank()) {
-                                lastError = DeepSeekApiException("DeepSeek 回傳空白內容")
+                                lastError = DeepSeekApiException("${profile.label} 回傳空白內容")
                                 if (attempt < maxRetries) { shouldRetry = true; retryDelayMs = 450L }
                                 else throw lastError!!
                             } else {
-                                val parsed = parseTranslations(rawText, items, route, elapsedMs)
+                                val parsed = parseTranslations(rawText, items, effectiveRoute, elapsedMs)
                                 if (onPartial != null) {
                                     for (tr in parsed) onPartial.invoke(tr)
                                 }
@@ -161,7 +348,7 @@ class DeepSeekClient(
                         val bodyStr = body?.string().orEmpty()
                         val errMsg = extractErrorMessage(bodyStr)
                         if (code == 400 && useEffort && (errMsg.contains("reasoning", ignoreCase = true) || errMsg.contains("unknown", ignoreCase = true))) {
-                            modelsWithoutReasoningEffort.add(route.model)
+                            modelsWithoutReasoningEffort.add(effectiveModel)
                             shouldRetry = true
                             retryDelayMs = 0L
                         } else if (code in listOf(429, 500, 502, 503, 504) && attempt < maxRetries) {
@@ -210,26 +397,31 @@ class DeepSeekClient(
     ): ReplyTranslationResult = withContext(Dispatchers.IO) {
         val cleanDraft = draft.trim()
         if (cleanDraft.isEmpty()) return@withContext ReplyTranslationResult("", emptyList(), 0L)
-        val apiKey = settings.apiKey.trim()
-        if (apiKey.isEmpty()) throw DeepSeekApiException("尚未設定 DEEPSEEK_API_KEY")
+        val profile = settings.activeProfile()
+            ?: throw DeepSeekApiException("尚未設定 API Key，請先到「設定」新增並選取一組金鑰")
 
-        val base = (overrideBaseUrl ?: settings.apiBaseUrl).trim().trimEnd('/')
-            .ifEmpty { RuntimeSettings.DEFAULT_BASE_URL }
-        val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
-        val model = settings.standardModel.trim().ifEmpty { RuntimeSettings.DEFAULT_MODEL }
+        val model = profile.model.trim().ifEmpty { settings.standardModel.trim().ifEmpty { RuntimeSettings.DEFAULT_MODEL } }
+        val url = resolveEndpoint(profile, model, settings)
         val startNs = System.nanoTime()
         var lastError: Exception? = null
 
         for (attempt in 0..maxRetries) {
-            val useEffort = model !in modelsWithoutReasoningEffort
+            val useEffort = profile.protocol == ApiProtocol.OPENAI &&
+                profile.providerId == "deepseek" &&
+                model !in modelsWithoutReasoningEffort
             val payload = buildReplyPayload(cleanDraft, contextWindow, matchedTerms, glossary, settings, model, useEffort)
-            val req = Request.Builder()
-                .url(url)
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .header("Authorization", "Bearer $apiKey")
-                .post(payload.toString().toRequestBody(JSON_MEDIA))
-                .build()
+            val sysText = buildReplySystemInstruction(glossary, settings)
+            val userText = payload["messages"]?.jsonArray?.getOrNull(1)?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val req = buildProtocolRequest(
+                profile = profile,
+                url = url,
+                model = model,
+                systemInstruction = sysText,
+                userContent = userText,
+                temperature = 0.4,
+                openaiPayload = payload,
+                useStream = false,
+            )
 
             var shouldRetry = false
             var retryDelayMs = 0L
@@ -239,7 +431,7 @@ class DeepSeekClient(
                     val code = resp.code
                     val bodyStr = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
-                        val rawText = extractMessageContent(bodyStr)
+                        val rawText = extractProtocolContent(bodyStr, profile.protocol)
                         if (rawText.isBlank()) {
                             lastError = DeepSeekApiException("DeepSeek 回傳空白內容")
                             if (attempt < maxRetries) { shouldRetry = true; retryDelayMs = 350L }

@@ -2,6 +2,7 @@ package com.contextlens.translator
 
 import android.app.Application
 import android.widget.Toast
+import com.contextlens.translator.data.DiagnosticLog
 import com.contextlens.translator.data.SettingsStore
 import com.contextlens.translator.data.db.AppDatabase
 import com.contextlens.translator.net.DeepSeekApiException
@@ -35,6 +36,7 @@ class ContextLensApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        DiagnosticLog.init(filesDir)
         database = AppDatabase.build(this)
         settingsStore = SettingsStore(this)
         glossaryEngine = GlossaryEngine(File(filesDir, "glossaries"))

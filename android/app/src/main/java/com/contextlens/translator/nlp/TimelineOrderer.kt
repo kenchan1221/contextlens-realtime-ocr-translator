@@ -16,6 +16,7 @@ data class ExistingTimelineNode(
     val sentDate: String?,
     val dateConfirmed: Boolean,
     val sentTimeMin: Int?,
+    val pendingBeforeDate: String? = null,
 )
 
 data class ScreenTimelineNode(
@@ -44,11 +45,13 @@ data class NewNodePlacement(
     val sentTimeMin: Int?,
 )
 
-data class PendingBatchPromotion(
+data class PendingBatchJoin(
     val batchId: Long,
-    val resolvedDate: String,
-    val mergedIntoVerified: Boolean = true,
-)
+    val screenIndexById: Map<Long, Int>,
+    val resolvedDate: String? = null,
+) {
+    fun linkedIds(screenIds: LongArray): Map<Long, Long> = screenIndexById.mapValues { (_, si) -> screenIds[si] }
+}
 
 data class DedupeCandidate(
     val id: Long,
@@ -60,24 +63,32 @@ data class DedupeCandidate(
     val sentDate: String?,
     val dateConfirmed: Boolean,
     val sentTimeMin: Int?,
+    val createdAtMs: Long? = null,
+)
+
+data class PendingBatchPlan(
+    val batchId: Long,
+    val beforeDate: String?,
+    val matched: List<MatchedNodeUpdate>,
+    val inserted: List<NewNodePlacement>,
+    val needsRenumber: Boolean,
+    val mergeFrom: List<PendingBatchJoin>,
 )
 
 data class StrictTimelinePlan(
-    /** Verified screen nodes matched to existing official messages (may enrich missing date/time). */
     val verifiedMatched: List<MatchedNodeUpdate>,
-    /** New screen nodes verified by a date divider or verified anchor (go to official chatroom). */
     val verifiedInserted: List<NewNodePlacement>,
     val verifiedNeedsRenumber: Boolean,
-    /** Existing pending batches that just touched a verified screen node/divider -> auto-heal into official! */
-    val batchesToPromote: List<PendingBatchPromotion>,
-    /** Unverified screen nodes stitched into an existing or newly created pending batch (null if none). */
-    val targetPendingBatchId: Long?,
-    /** If two pending batches were bridged by this screen, merge these secondary batch IDs into targetPendingBatchId. */
-    val pendingBatchesToMerge: List<Long>,
-    val pendingMatched: List<MatchedNodeUpdate>,
-    val pendingInserted: List<NewNodePlacement>,
-    val pendingNeedsRenumber: Boolean,
-)
+    val batchesToPromote: List<PendingBatchJoin>,
+    val pendingBatches: List<PendingBatchPlan>,
+    /** Existing row ID -> new batch ID. Apply splits before promoting or joining any batch. */
+    val pendingMoves: Map<Long, Long>,
+) {
+    val targetPendingBatchId: Long? get() = pendingBatches.singleOrNull()?.batchId
+    val pendingBeforeDate: String? get() = pendingBatches.singleOrNull()?.beforeDate
+    val pendingMatched get() = pendingBatches.flatMap { it.matched }
+    val pendingInserted get() = pendingBatches.flatMap { it.inserted }
+}
 
 /**
  * Pure-Kotlin strict-mode chronological timeline planner (zero date guessing).
@@ -87,15 +98,25 @@ data class StrictTimelinePlan(
  *   2. It connects via monotonic DP anchor stitching to an already-verified official message
  *      without crossing a date divider or an unmarked >= 60 min day-boundary timestamp wrap.
  *
- * Otherwise, it stays isolated inside a contiguous `pendingBatchId` (never polluting the official
- * timeline). As the user keeps scrolling, overlapping pending pages stitch into the same batch;
- * the moment any page in that batch hits a date divider or verified anchor, the entire batch is
- * flagged in `batchesToPromote` for automatic promotion (auto-heal) into the official chatroom.
+ * A divider dates the run below it and strictly bounds the one above it. A run with no
+ * reliable date remains pending, including through later page joins and app restarts.
  */
 object TimelineOrderer {
 
     const val RANK_STEP = 1000.0
     private const val MIN_GAP = 1e-4
+
+    private data class Overlap(
+        val batchId: Long,
+        val nodes: List<ExistingTimelineNode>,
+        val anchors: List<Pair<Int, Int>>,
+        val reliable: Boolean,
+    ) {
+        val beforeDate = nodes.mapNotNull { it.pendingBeforeDate }.minOrNull()
+
+        fun join(day: String? = null) =
+            PendingBatchJoin(batchId, anchors.associate { (si, ei) -> nodes[ei].id to si }, day)
+    }
 
     fun planStrict(
         verified: List<ExistingTimelineNode>,
@@ -103,154 +124,142 @@ object TimelineOrderer {
         screen: List<ScreenTimelineNode>,
         dateDividers: List<Pair<Int, String>>, // (centerY, "YYYY-MM-DD")
         nextNewBatchId: Long,
+        previousCenters: Map<Long, Int> = emptyMap(),
+        trackedLinks: Map<Int, Long> = emptyMap(),
     ): StrictTimelinePlan {
-        if (screen.isEmpty()) {
-            return StrictTimelinePlan(emptyList(), emptyList(), false, emptyList(), null, emptyList(), emptyList(), emptyList(), false)
-        }
-
-        val sortedDividers = dateDividers.sortedBy { it.first }
-        val dividerDates = sortedDividers.mapNotNull { (y, d) ->
+        val dividers = dateDividers.sortedBy { it.first }.mapNotNull { (y, d) ->
             runCatching { LocalDate.parse(d) }.getOrNull()?.let { y to it }
         }
-
-        val isVerified = BooleanArray(screen.size)
         val sDate = arrayOfNulls<LocalDate>(screen.size)
         val sConfirmed = BooleanArray(screen.size)
-        val sTime = IntArray(screen.size) { screen[it].sentTimeMin ?: -1 }
-
-        fun hasDividerBetween(iA: Int, iB: Int): Boolean {
-            val yLo = min(screen[iA].centerY, screen[iB].centerY)
-            val yHi = max(screen[iA].centerY, screen[iB].centerY)
-            return dividerDates.any { (dy, _) -> dy in yLo..yHi }
+        val sTime = IntArray(screen.size) { screen[it].sentTimeMin?.takeIf { t -> t in 0..1439 } ?: -1 }
+        // A missing clock must not hide a wrap. Borrow only a unique, informative match
+        // for this boundary check; never copy its time onto an unmatched new message.
+        val missing = screen.filter { it.sentTimeMin == null && informative(it.normalizedText) }
+            .mapTo(hashSetOf()) { it.sourceHash }
+        val history = verified.asSequence() + pendingByBatch.values.asSequence().flatten()
+        val known = history.filter { it.sourceHash in missing }.groupBy { it.sourceHash }
+        val baseMotion = trackFrame(previousCenters, history, screen)
+        val motion = if (trackedLinks.isEmpty()) {
+            baseMotion
+        } else {
+            FrameMotion(
+                previousIds = baseMotion.previousIds + trackedLinks.values,
+                links = baseMotion.links + trackedLinks,
+            )
         }
-
-        // 1. Apply exact confirmed dates from on-screen date dividers (strictly below each divider)
-        for (i in screen.indices) {
-            val cy = screen[i].centerY
-            var active: LocalDate? = null
-            for ((dy, d) in dividerDates) {
-                if (dy < cy) active = d else break
-            }
-            if (active != null) {
-                isVerified[i] = true
-                sDate[i] = active
-                sConfirmed[i] = true
-            }
+        val boundaryTimes = IntArray(screen.size) { i ->
+            screen[i].sentTimeMin ?: known[screen[i].sourceHash]?.singleOrNull()?.sentTimeMin ?: -1
         }
-
-        // 2. Match screen nodes against already-verified official history (strict monotonic DP)
-        val verifiedAnchors = findBestAnchors(verified, screen, sDate, sConfirmed)
-        for ((si, ei) in verifiedAnchors) {
-            val ex = verified[ei]
-            isVerified[si] = true
-            val exDate = ex.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-            if (sDate[si] == null && exDate != null) {
-                sDate[si] = exDate
-                sConfirmed[si] = ex.dateConfirmed
-            } else if (sDate[si] != null && !sConfirmed[si] && exDate != null && ex.dateConfirmed) {
-                sDate[si] = exDate
-                sConfirmed[si] = true
-            }
-            if (sTime[si] < 0 && ex.sentTimeMin != null) {
-                sTime[si] = ex.sentTimeMin
+        val runs = mutableListOf<IntRange>()
+        val runAt = IntArray(screen.size)
+        val upperBounds = mutableListOf<String?>()
+        val byDivider = screen.indices.groupBy { i -> dividers.indexOfLast { it.first < screen[i].centerY } }
+        for ((divider, indices) in byDivider) {
+            val parts = splitAtMidnight(indices.first()..indices.last()) { boundaryTimes[it] }
+            for ((part, range) in parts.withIndex()) {
+                val day = dividers.getOrNull(divider)?.second?.takeIf { part == 0 }
+                for (i in range) {
+                    runAt[i] = runs.size
+                    sDate[i] = day
+                    sConfirmed[i] = day != null
+                }
+                runs.add(range)
+                upperBounds.add(dividers.getOrNull(divider + 1)?.second?.toString())
             }
         }
 
-        // 3. Propagate verified status & date along contiguous same-day neighbors
-        //    (NEVER cross a date divider or an unmarked late-night -> next-day wrap, even across null-timestamp bubbles!)
-        var lastFwdTime = sTime[0]
-        for (i in 1 until screen.size) {
-            if (isVerified[i]) {
-                if (sTime[i] >= 0) lastFwdTime = sTime[i]
-                continue
-            }
-            if (!isVerified[i - 1]) {
-                if (sTime[i] >= 0) lastFwdTime = sTime[i]
-                continue
-            }
-            if (hasDividerBetween(i - 1, i)) {
-                lastFwdTime = sTime[i]
-                continue
-            }
-            val pt = if (sTime[i - 1] >= 0) sTime[i - 1] else lastFwdTime
-            val ct = sTime[i]
-            if (pt >= 0 && ct >= 0 && isLikelyMidnightWrap(pt, ct)) continue
-            isVerified[i] = true
-            sDate[i] = sDate[i - 1]
-            sConfirmed[i] = sConfirmed[i - 1]
-            if (ct >= 0) lastFwdTime = ct
-        }
-        var lastBwdTime = sTime[screen.lastIndex]
-        for (i in screen.size - 2 downTo 0) {
-            if (isVerified[i]) {
-                if (sTime[i] >= 0) lastBwdTime = sTime[i]
-                continue
-            }
-            if (!isVerified[i + 1]) {
-                if (sTime[i] >= 0) lastBwdTime = sTime[i]
-                continue
-            }
-            if (hasDividerBetween(i, i + 1)) {
-                lastBwdTime = sTime[i]
-                continue
-            }
-            val nt = if (sTime[i + 1] >= 0) sTime[i + 1] else lastBwdTime
-            val ct = sTime[i]
-            if (nt >= 0 && ct >= 0 && isLikelyMidnightWrap(ct, nt)) continue
-            isVerified[i] = true
-            sDate[i] = sDate[i + 1]
-            sConfirmed[i] = sConfirmed[i + 1]
-            if (ct >= 0) lastBwdTime = ct
-        }
-
-        // 4. Check overlap with every existing pending batch for auto-heal or seamless stitching
-        val batchesToPromote = mutableListOf<PendingBatchPromotion>()
-        val pendingAnchorMap = linkedMapOf<Long, List<Pair<Int, Int>>>()
-        val unverifiedTouchedBatches = linkedSetOf<Long>()
-        val promotedBatchIds = hashSetOf<Long>()
-
-        for ((batchId, batchNodes) in pendingByBatch) {
-            if (batchNodes.isEmpty()) continue
-            val anchors = findBestAnchors(batchNodes, screen, sDate, sConfirmed, allowShortSingleIfSmall = true)
+        var nextId = nextNewBatchId
+        val moves = mutableMapOf<Long, Long>()
+        val overlaps = List(runs.size) { mutableListOf<Overlap>() }
+        for ((batchId, nodes) in pendingByBatch) {
+            val anchors = findBestAnchors(nodes, screen, sDate, sConfirmed, pending = true, motion = motion)
             if (anchors.isEmpty()) continue
-            pendingAnchorMap[batchId] = anchors
-            val verifiedHit = anchors.firstOrNull { (si, _) -> isVerified[si] && sDate[si] != null }
-            if (verifiedHit != null) {
-                val healedDate = sDate[verifiedHit.first]!!
-                batchesToPromote.add(PendingBatchPromotion(batchId, healedDate.toString()))
-                promotedBatchIds.add(batchId)
-                // Any unverified screen node overlapping this same promoted batch (same side of divider) also heals
-                for ((si, _) in anchors) {
-                    if (!isVerified[si] && !hasDividerBetween(si, verifiedHit.first)) {
-                        isVerified[si] = true
-                        sDate[si] = healedDate
-                        sConfirmed[si] = true
+
+            // A divider missed on an earlier frame may now cut through an existing batch.
+            // Rows not seen between the two bounding anchors must not follow either promotion.
+            val cuts = sortedSetOf(0, nodes.size)
+            splitAtMidnight(nodes.indices) { nodes[it].sentTimeMin ?: -1 }.forEach { cuts.add(it.first) }
+            val (firstScreen, firstStored) = anchors.first()
+            if (sConfirmed[firstScreen] && anchors.any { (si, ei) -> isDateAnchor(screen[si], nodes[ei]) }) {
+                cuts.add(firstStored)
+            }
+            for ((left, right) in anchors.zipWithNext()) {
+                if (runAt[left.first] != runAt[right.first]) {
+                    cuts.add(left.second + 1)
+                    cuts.add(right.second)
+                }
+            }
+            for ((start, end) in cuts.zipWithNext()) {
+                val id = if (start == 0) batchId else nextId++
+                val part = nodes.subList(start, end)
+                if (id != batchId) for (node in part) moves[node.id] = id
+                val matches = anchors.filter { it.second in start until end }.map { (si, ei) -> si to ei - start }
+                if (matches.isEmpty()) continue
+                val reliable = matches.any { (si, ei) -> isDateAnchor(screen[si], part[ei]) }
+                overlaps[runAt[matches.first().first]].add(Overlap(id, part, matches, reliable))
+            }
+        }
+
+        val verifiedAnchors = mutableListOf<Pair<Int, Int>>()
+        val promotions = mutableListOf<PendingBatchJoin>()
+        val pending = mutableListOf<PendingBatchPlan>()
+        for ((ri, range) in runs.withIndex()) {
+            val touched = overlaps[ri].sortedByDescending { it.anchors.size }
+            val reliable = touched.filter { it.reliable }
+            // Weak overlap can align an undated page, but cannot bridge batches or decide a date.
+            val joined = reliable.ifEmpty { touched.take(1) }
+            val limit = (joined.mapNotNull { it.beforeDate } + listOfNotNull(upperBounds[ri])).minOrNull()
+            val explicit = sDate[range.first]
+            val anchors = findBestAnchors(
+                verified, screen, sDate, sConfirmed, range = range, beforeDate = limit, motion = motion,
+            )
+            val anchoredDay = anchors.firstOrNull()?.let { (_, ei) -> verified[ei].sentDate }
+            val date = explicit ?: anchoredDay?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            val official = anchors.filter { (_, ei) -> date != null && verified[ei].sentDate == date.toString() }
+            for (overlap in joined) {
+                if (date != null && !overlap.reliable) continue
+                for ((si, ei) in overlap.anchors) {
+                    overlap.nodes[ei].sentTimeMin?.let { sTime[si] = it }
+                }
+            }
+            for ((si, ei) in official) verified[ei].sentTimeMin?.let { sTime[si] = it }
+            val target = joined.firstOrNull { date == null || it.reliable }
+            if (official.isNotEmpty()) {
+                reconcileClocks(range, screen, sTime, verified, official)
+            } else {
+                reconcileClocks(range, screen, sTime, target?.nodes.orEmpty(), target?.anchors.orEmpty())
+            }
+            if (date != null) {
+                for (i in range) {
+                    sDate[i] = date
+                    sConfirmed[i] = true
+                }
+                verifiedAnchors += official
+                for (overlap in reliable) {
+                    val bound = overlap.beforeDate
+                    if (bound == null || date.toString() < bound) {
+                        promotions.add(overlap.join(date.toString()))
                     }
                 }
-            } else {
-                unverifiedTouchedBatches.add(batchId)
+                continue
             }
+
+            val (matched, inserted, renumber) = placeIntoSequence(
+                target?.nodes.orEmpty(), range.toList(), target?.anchors.orEmpty(),
+                sDate, sConfirmed, sTime, useDateSlotWhenUnanchored = false,
+            )
+            pending.add(
+                PendingBatchPlan(
+                    target?.batchId ?: nextId++, limit, matched, inserted, renumber,
+                    joined.drop(1).map { it.join() },
+                )
+            )
         }
 
-        // Re-propagate once in case an auto-healed node unlocked an adjacent unverified node on the same side of a divider
-        if (promotedBatchIds.isNotEmpty()) {
-            for (i in 1 until screen.size) {
-                if (isVerified[i] || !isVerified[i - 1] || hasDividerBetween(i - 1, i)) continue
-                if (sTime[i - 1] >= 0 && sTime[i] >= 0 && isLikelyMidnightWrap(sTime[i - 1], sTime[i])) continue
-                isVerified[i] = true; sDate[i] = sDate[i - 1]; sConfirmed[i] = true
-            }
-            for (i in screen.size - 2 downTo 0) {
-                if (isVerified[i] || !isVerified[i + 1] || hasDividerBetween(i, i + 1)) continue
-                if (sTime[i] >= 0 && sTime[i + 1] >= 0 && isLikelyMidnightWrap(sTime[i], sTime[i + 1])) continue
-                isVerified[i] = true; sDate[i] = sDate[i + 1]; sConfirmed[i] = true
-            }
-        }
-
-        // 5. Place verified screen indices into `verified` using anchor stitching or exact divider-date slot
-        val verifiedIndices = screen.indices.filter { isVerified[it] }
         val (vMatched, vInserted, vRenumber) = placeIntoSequence(
             existing = verified,
-            subsetIndices = verifiedIndices,
+            subsetIndices = screen.indices.filter { sConfirmed[it] },
             anchors = verifiedAnchors,
             sDate = sDate,
             sConfirmed = sConfirmed,
@@ -258,63 +267,92 @@ object TimelineOrderer {
             useDateSlotWhenUnanchored = true,
         )
 
-        // 6. Place unverified screen indices into an existing pending batch (stitching) or a new batch
-        val unverifiedIndices = screen.indices.filter { !isVerified[it] }
-        if (unverifiedIndices.isEmpty()) {
-            return StrictTimelinePlan(
-                verifiedMatched = vMatched,
-                verifiedInserted = vInserted,
-                verifiedNeedsRenumber = vRenumber,
-                batchesToPromote = batchesToPromote,
-                targetPendingBatchId = null,
-                pendingBatchesToMerge = emptyList(),
-                pendingMatched = emptyList(),
-                pendingInserted = emptyList(),
-                pendingNeedsRenumber = false,
-            )
+        return StrictTimelinePlan(vMatched, vInserted, vRenumber, promotions, pending, moves)
+    }
+
+    private fun splitAtMidnight(range: IntRange, minutes: (Int) -> Int): List<IntRange> {
+        val runs = mutableListOf<IntRange>()
+        var start = range.first
+        var prev = -1
+        for (i in range) {
+            val curMin = minutes(i)
+            if (curMin < 0) continue
+            if (prev >= 0) {
+                val prevMin = minutes(prev)
+                val sameHourOnes = (prevMin / 60) % 10 == (curMin / 60) % 10
+                val closeMinute = abs(prevMin % 60 - curMin % 60) <= 5
+                val ocrHourTypo = sameHourOnes && closeMinute &&
+                    (abs(prevMin - curMin) in 595..605 || abs(prevMin - curMin) in 1195..1205)
+                // An isolated single-bubble OCR clock glitch returns to >= prevMin - 15 on a later bubble
+                val returnsLater = !ocrHourTypo && isLikelyMidnightWrap(prevMin, curMin) &&
+                    ((i + 1)..range.last).any { k ->
+                        val km = minutes(k)
+                        km >= 0 && km >= prevMin - 15
+                    }
+                if (ocrHourTypo || returnsLater) {
+                    continue
+                }
+                if (isLikelyMidnightWrap(prevMin, curMin)) {
+                    runs.add(start..prev)
+                    if (i > prev + 1) runs.add(prev + 1 until i)
+                    start = i
+                }
+            }
+            prev = i
+        }
+        runs.add(start..range.last)
+        return runs
+    }
+
+    private fun reconcileClocks(
+        range: IntRange,
+        screen: List<ScreenTimelineNode>,
+        times: IntArray,
+        stored: List<ExistingTimelineNode>,
+        anchors: List<Pair<Int, Int>>,
+    ) {
+        fun neighbour(from: Int, step: Int): Int {
+            var next = from + step
+            while (next in stored.indices && stored[next].sentDate == stored[from].sentDate) {
+                stored[next].sentTimeMin?.let { return it }
+                next += step
+            }
+            return -1
         }
 
-        val activeTouched = unverifiedTouchedBatches.filter { it !in promotedBatchIds }
-        val targetBatchId: Long
-        val batchesToMerge: List<Long>
-        val targetNodes: List<ExistingTimelineNode>
-        val targetAnchors: List<Pair<Int, Int>>
-
-        if (activeTouched.isNotEmpty()) {
-            // Keep the batch with the most anchor matches as primary; merge any others bridged by this screen
-            val sortedTouched = activeTouched.sortedByDescending { pendingAnchorMap[it]?.size ?: 0 }
-            targetBatchId = sortedTouched.first()
-            batchesToMerge = sortedTouched.drop(1)
-            targetNodes = pendingByBatch[targetBatchId].orEmpty()
-            targetAnchors = pendingAnchorMap[targetBatchId].orEmpty().filter { !isVerified[it.first] }
-        } else {
-            targetBatchId = nextNewBatchId
-            batchesToMerge = emptyList()
-            targetNodes = emptyList()
-            targetAnchors = emptyList()
+        // Include one known clock beyond each edge. Otherwise a rejected timestamp
+        // can reappear as soon as one of its neighbours scrolls off screen.
+        val window = IntArray(range.last - range.first + 3) { -1 }
+        for (i in range) window[i - range.first + 1] = times[i]
+        if (anchors.isNotEmpty()) {
+            window[0] = neighbour(anchors.first().second, -1)
+            window[window.lastIndex] = neighbour(anchors.last().second, 1)
         }
+        val disputed = conflictingClocks(window)
+        if (disputed.isEmpty()) return
+        for (i in disputed) {
+            if (i == 0 || i == window.lastIndex) continue
+            val fresh = screen[range.first + i - 1].sentTimeMin
+            window[i] = fresh?.takeIf { it in 0..1439 && it != window[i] } ?: -1
+        }
+        for (i in conflictingClocks(window)) window[i] = -1
+        for (i in range) times[i] = window[i - range.first + 1]
+    }
 
-        val (pMatched, pInserted, pRenumber) = placeIntoSequence(
-            existing = targetNodes,
-            subsetIndices = unverifiedIndices,
-            anchors = targetAnchors,
-            sDate = arrayOfNulls(screen.size), // pending nodes never hold guessed dates
-            sConfirmed = BooleanArray(screen.size),
-            sTime = sTime,
-            useDateSlotWhenUnanchored = false,
-        )
-
-        return StrictTimelinePlan(
-            verifiedMatched = vMatched,
-            verifiedInserted = vInserted,
-            verifiedNeedsRenumber = vRenumber,
-            batchesToPromote = batchesToPromote,
-            targetPendingBatchId = targetBatchId,
-            pendingBatchesToMerge = batchesToMerge,
-            pendingMatched = pMatched,
-            pendingInserted = pInserted,
-            pendingNeedsRenumber = pRenumber,
-        )
+    /** Screen order wins. Reject the reading whose removal restores the tighter ordered interval. */
+    private fun conflictingClocks(times: IntArray): Set<Int> {
+        val seen = times.indices.filter { times[it] >= 0 }
+        val conflicts = mutableSetOf<Int>()
+        for (i in 1 until seen.size) {
+            val a = seen[i - 1]
+            val b = seen[i]
+            if (times[a] <= times[b]) continue
+            val left = seen.getOrNull(i - 2)?.let { times[b] - times[it] }?.takeIf { it >= 0 } ?: Int.MAX_VALUE
+            val right = seen.getOrNull(i + 1)?.let { times[it] - times[a] }?.takeIf { it >= 0 } ?: Int.MAX_VALUE
+            if (left <= right) conflicts.add(a)
+            if (right <= left) conflicts.add(b)
+        }
+        return conflicts
     }
 
     /**
@@ -463,24 +501,30 @@ object TimelineOrderer {
     )
 
     /**
-     * Merges a contiguous pending `batch` (ascending) into `verified` (ascending) with explicit
-     * `targetDate`. Prefers anchor-stitching when the batch overlaps already-verified messages
-     * (preserving exact bubble-level neighbor order even with null/identical timestamps during
-     * auto-heal), falling back to `findDateInsertionIndex` for manual date assignment.
+     * For automatic joins, retain the one-to-one IDs observed on the bridging frame.
+     * Only manual assignment lacks that frame and needs a fresh search by date.
      */
     fun planBatchPromotion(
         verified: List<ExistingTimelineNode>,
         batch: List<ExistingTimelineNode>,
-        targetDate: String,
+        targetDate: String?,
+        linkedIds: Map<Long, Long>? = null,
     ): BatchPromotionResult {
         if (batch.isEmpty()) return BatchPromotionResult(emptyList(), verified.map { it.id })
-        val td = runCatching { LocalDate.parse(targetDate) }.getOrNull()
-        val batchAsScreen = batch.mapIndexed { idx, m ->
-            ScreenTimelineNode(idx, m.sourceHash, m.normalizedText, m.replyToText, idx * 100, m.sentTimeMin)
+        val anchors = if (linkedIds != null) {
+            val position = verified.withIndex().associate { it.value.id to it.index }
+            val pairs = batch.mapIndexedNotNull { bi, m -> linkedIds[m.id]?.let { bi to position.getValue(it) } }
+            require(pairs.isNotEmpty() && pairs.size == linkedIds.size && pairs.zipWithNext().all { (a, b) -> a.second < b.second })
+            require(pairs.all { (_, ei) -> verified[ei].sentDate == targetDate })
+            require(targetDate == null || batch.all { it.pendingBeforeDate == null || targetDate < it.pendingBeforeDate })
+            pairs
+        } else {
+            val td = LocalDate.parse(requireNotNull(targetDate))
+            val batchAsScreen = batch.mapIndexed { idx, m ->
+                ScreenTimelineNode(idx, m.sourceHash, m.normalizedText, m.replyToText, idx * 100, m.sentTimeMin)
+            }
+            findBestAnchors(verified, batchAsScreen, Array(batch.size) { td }, BooleanArray(batch.size) { true })
         }
-        val bDates = Array(batch.size) { td }
-        val bConf = BooleanArray(batch.size) { td != null }
-        val anchors = findBestAnchors(verified, batchAsScreen, bDates, bConf, allowShortSingleIfSmall = false)
 
         val dupIds = mutableListOf<Long>()
         val result = verified.map { it.id }.toMutableList()
@@ -514,22 +558,9 @@ object TimelineOrderer {
                 result.addAll(pos, toAdd)
             }
         } else {
-            // Manual assignment or non-overlapping: insert contiguously at exact (targetDate, timeMin) slot
-            val existingSameDateKeys = verified
-                .filter { it.sentDate == targetDate }
-                .map { "${it.sourceHash}|${it.sentTimeMin ?: -1}" }
-                .toHashSet()
-            val toInsert = mutableListOf<ExistingTimelineNode>()
-            for (m in batch) {
-                val k = "${m.sourceHash}|${m.sentTimeMin ?: -1}"
-                if (k in existingSameDateKeys && m.sentTimeMin != null) {
-                    dupIds.add(m.id)
-                } else {
-                    toInsert.add(m)
-                }
-            }
-            val idx = findDateInsertionIndex(verified, targetDate, toInsert.map { it.sentTimeMin })
-            result.addAll(idx.coerceIn(0, result.size), toInsert.map { it.id })
+            // Same text and minute are not a message ID. Without overlap, preserve every occurrence.
+            val idx = findDateInsertionIndex(verified, requireNotNull(targetDate), batch.map { it.sentTimeMin })
+            result.addAll(idx, batch.map { it.id })
         }
         return BatchPromotionResult(dupIds, result)
     }
@@ -641,7 +672,7 @@ object TimelineOrderer {
             } else {
                 keepDate = ex.sentDate; keepConf = ex.dateConfirmed
             }
-            val keepTime = ex.sentTimeMin ?: sTime[si].takeIf { it >= 0 }
+            val keepTime = sTime[si].takeIf { it >= 0 }
             val changed = keepDate != ex.sentDate || keepConf != ex.dateConfirmed || keepTime != ex.sentTimeMin
             MatchedNodeUpdate(si, ex.id, keepDate, keepConf, keepTime, changed)
         }
@@ -658,97 +689,131 @@ object TimelineOrderer {
         return Triple(matched, inserted, needsRenumber)
     }
 
-    internal fun findBestAnchors(
+    private data class FrameMotion(val previousIds: Set<Long>, val links: Map<Int, Long>)
+
+    /** Find one common vertical displacement, not the nearest occurrence of each string. */
+    private fun trackFrame(
+        centers: Map<Long, Int>,
+        history: Sequence<ExistingTimelineNode>,
+        screen: List<ScreenTimelineNode>,
+    ): FrameMotion {
+        val none = FrameMotion(centers.keys, emptyMap())
+        if (centers.isEmpty() || screen.isEmpty()) return none
+        val previous = history.filter { it.id in centers }.toList()
+        val gap = screen.zipWithNext { a, b -> b.centerY - a.centerY }.minOrNull() ?: 0
+        val tolerance = (gap / 6).coerceIn(4, 22)
+        data class Hit(val si: Int, val id: Long, val dy: Int, val exact: Boolean)
+        val hits = mutableListOf<Hit>()
+        for ((si, s) in screen.withIndex()) {
+            val core = hangulCore(s.normalizedText)
+            val sBi = bigrams(core)
+            for (e in previous) {
+                if (!compatibleReply(s, e)) continue
+                val other = hangulCore(e.normalizedText)
+                val exact = s.sourceHash == e.sourceHash || (core.isNotEmpty() && core == other)
+                val near = !exact && (
+                    (min(core.length, other.length) >= 2 && ArtistNormalizer.levenshteinAtMostOne(core, other)) ||
+                        (min(core.length, other.length) >= 5 && fuzzyCoreSimilarity(core, sBi, other, bigrams(other)) >= 0.72)
+                    )
+                if (!exact && !near) continue
+                hits.add(Hit(si, e.id, s.centerY - centers.getValue(e.id), exact))
+            }
+        }
+        val votes = hits.filter { it.exact }
+        val shifts = votes.map { it.dy }.distinct().associateWith { dy -> votes.count { abs(it.dy - dy) <= tolerance } }
+        val best = shifts.maxByOrNull { it.value } ?: return none
+        if (best.value == 1) {
+            val edge = votes.singleOrNull() ?: return none
+            val bubble = screen[edge.si]
+            val stationary = centers.size == 1 && screen.size == 1 && abs(edge.dy) <= tolerance
+            val crossedEdge = if (edge.dy > 0) {
+                centers[edge.id] == centers.values.minOrNull() && edge.si >= screen.lastIndex - 1
+            } else {
+                centers[edge.id] == centers.values.maxOrNull() && edge.si <= 1
+            }
+            // A unique short phrase can maintain an edge-to-edge pending overlap, not date it.
+            if (!stationary && (!crossedEdge || letterCount(bubble.normalizedText) < 3)) return none
+            val oldTime = previous.first { it.id == edge.id }.sentTimeMin
+            if (oldTime != null && bubble.sentTimeMin != null && oldTime != bubble.sentTimeMin) return none
+            return FrameMotion(centers.keys, mapOf(edge.si to edge.id))
+        }
+        if (shifts.any { (dy, n) -> n == best.value && abs(dy - best.key) > tolerance }) return none
+        val aligned = hits.filter {
+            // Clipping moves the centre at the top/bottom, but cannot justify a looser text match.
+            val edge = it.exact && (it.si == 0 || it.si == screen.lastIndex)
+            abs(it.dy - best.key) <= if (edge) 2 * tolerance else tolerance
+        }
+        if (aligned.distinctBy { it.si }.size != aligned.size || aligned.distinctBy { it.id }.size != aligned.size) return none
+        return FrameMotion(centers.keys, aligned.associate { it.si to it.id })
+    }
+
+    private fun compatibleReply(s: ScreenTimelineNode, e: ExistingTimelineNode): Boolean =
+        s.sourceHash == e.sourceHash || s.replyToText.isBlank() || e.replyToText.isBlank() ||
+            s.replyToText == e.replyToText.substringBefore("（").trim()
+
+    private fun findBestAnchors(
         existing: List<ExistingTimelineNode>,
         screen: List<ScreenTimelineNode>,
         sDate: Array<LocalDate?>,
         sConfirmed: BooleanArray,
-        allowShortSingleIfSmall: Boolean = false,
+        pending: Boolean = false,
+        range: IntRange = screen.indices,
+        beforeDate: String? = null,
+        motion: FrameMotion = FrameMotion(emptySet(), emptyMap()),
     ): List<Pair<Int, Int>> {
         if (existing.isEmpty() || screen.isEmpty()) return emptyList()
-        val byHash = hashMapOf<String, MutableList<Int>>()
         val existingCores = Array(existing.size) { hangulCore(existing[it].normalizedText) }
         val existingBigrams = Array(existing.size) { bigrams(existingCores[it]) }
-        for (ei in existing.indices) {
-            byHash.getOrPut(existing[ei].sourceHash) { mutableListOf() }.add(ei)
-        }
 
         data class Cand(val si: Int, val ei: Int, val baseScore: Double)
+        fun compatibleDate(si: Int, e: ExistingTimelineNode): Boolean {
+            if (beforeDate != null && e.sentDate != null && e.sentDate >= beforeDate) return false
+            val day = sDate[si]?.toString()
+            if (day != null && e.pendingBeforeDate != null && day >= e.pendingBeforeDate) return false
+            return !sConfirmed[si] || !e.dateConfirmed || day == null || e.sentDate == null || day == e.sentDate
+        }
         val cands = mutableListOf<Cand>()
-        for (si in screen.indices) {
+        for (si in range) {
             val s = screen[si]
-            val exactMatches = byHash[s.sourceHash]
-            val isShort = s.normalizedText.length < 6 && s.replyToText.isEmpty()
-
-            if (exactMatches != null) {
-                for (ei in exactMatches) {
-                    val e = existing[ei]
-                    val eDate = e.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-                    if (sConfirmed[si] && e.dateConfirmed && sDate[si] != null && eDate != null && sDate[si] != eDate) {
-                        continue
-                    }
-                    val st = s.sentTimeMin
-                    val et = e.sentTimeMin
-                    if (st != null && et != null) {
-                        if (isShort && st != et) continue
-                        if (abs(st - et) > 30 && !isLikelyOcrHourDigitTypo(st, et)) continue
-                    }
-                    var score = if (isShort) 1.5 else 3.0
-                    if (st != null && et != null) {
-                        if (st == et) score += 3.5
-                        else if (abs(st - et) <= 1) score += 0.5
-                        else score -= 1.0
-                    }
-                    if (sDate[si] != null && eDate != null && sDate[si] == eDate) score += 1.5
-                    if (s.replyToText.isNotEmpty() && s.replyToText == e.replyToText) score += 2.0
-                    score += 0.001 * ei / max(1, existing.size)
-                    if (score > 0.0) cands.add(Cand(si, ei, score))
+            val core = hangulCore(s.normalizedText)
+            val bi = bigrams(core)
+            val short = !informative(s.normalizedText) && !informative(s.replyToText)
+            for ((ei, e) in existing.withIndex()) {
+                if (!compatibleDate(si, e) || !compatibleReply(s, e)) continue
+                val tracked = motion.links[si] == e.id
+                if (!tracked && motion.links.isNotEmpty() && (e.id in motion.previousIds || si in motion.links)) continue
+                val exact = s.sourceHash == e.sourceHash
+                val st = s.sentTimeMin
+                val et = e.sentTimeMin
+                if (!tracked && st != null && et != null && st != et) {
+                    if (short || (abs(st - et) > 30 && !isLikelyOcrHourDigitTypo(st, et))) continue
                 }
-            } else {
-                // Tier 2: Fuzzy Hangul-core match to tolerate 1–2 char OCR jitter (`.` vs `,`, `..` vs `...`, spacing, or noise tail)
-                val sCore = hangulCore(s.normalizedText)
-                if (sCore.length >= 5) {
-                    val sBi = bigrams(sCore)
-                    for (ei in existing.indices) {
-                        val eCore = existingCores[ei]
-                        if (eCore.length < 5) continue
-                        val sim = fuzzyCoreSimilarity(sCore, sBi, eCore, existingBigrams[ei])
-                        if (sim < 0.72) continue
-                        val e = existing[ei]
-                        val eDate = e.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-                        if (sConfirmed[si] && e.dateConfirmed && sDate[si] != null && eDate != null && sDate[si] != eDate) {
-                            continue
-                        }
-                        val st = s.sentTimeMin
-                        val et = e.sentTimeMin
-                        if (st != null && et != null && abs(st - et) > 30 && !isLikelyOcrHourDigitTypo(st, et)) {
-                            continue
-                        }
-                        var score = 2.6 * sim
-                        if (st != null && et != null) {
-                            if (st == et) score += 3.5
-                            else if (abs(st - et) <= 1) score += 0.5
-                            else score -= 1.0
-                        }
-                        if (sDate[si] != null && eDate != null && sDate[si] == eDate) score += 1.5
-                        if (s.replyToText.isNotEmpty() && e.replyToText.isNotEmpty()) {
-                            val rSim = fuzzyCoreSimilarity(
-                                hangulCore(s.replyToText),
-                                bigrams(hangulCore(s.replyToText)),
-                                hangulCore(e.replyToText),
-                                bigrams(hangulCore(e.replyToText)),
-                            )
-                            if (rSim >= 0.72) score += 1.8 * rSim
-                        }
-                        score += 0.001 * ei / max(1, existing.size)
-                        if (score > 0.0) cands.add(Cand(si, ei, score))
-                    }
+                var score = when {
+                    tracked -> 12.0
+                    exact -> if (short) 1.5 else 3.0
+                    core.length >= 5 && existingCores[ei].length >= 5 ->
+                        2.6 * fuzzyCoreSimilarity(core, bi, existingCores[ei], existingBigrams[ei])
+                    else -> 0.0
                 }
+                if (score == 0.0) continue
+                if (st != null && st == et) score += 3.5
+                if (s.replyToText.isNotEmpty() && s.replyToText == e.replyToText) score += 2.0
+                cands.add(Cand(si, ei, score))
             }
         }
         if (cands.isEmpty()) return emptyList()
 
-        cands.sortWith(compareBy({ it.si }, { it.ei }))
+        // An arbitrary DP tie-break between days must never become a date decision.
+        // Only a distinctive observation that points to one confirmed day gets a vote.
+        if (!pending && sDate[range.first] == null) {
+            val day = cands.filter { c ->
+                existing[c.ei].dateConfirmed && isDateAnchor(screen[c.si], existing[c.ei])
+            }.groupBy { it.si }.values.mapNotNull { choices ->
+                choices.mapNotNull { existing[it.ei].sentDate }.distinct().singleOrNull()
+            }.distinct().singleOrNull() ?: return emptyList()
+            cands.removeAll { !existing[it.ei].dateConfirmed || existing[it.ei].sentDate != day }
+        }
+
         val dp = DoubleArray(cands.size)
         val parent = IntArray(cands.size) { -1 }
         var bestIdx = 0
@@ -758,6 +823,8 @@ object TimelineOrderer {
                 if (cands[j].si < cands[i].si && cands[j].ei < cands[i].ei) {
                     val ds = cands[i].si - cands[j].si
                     val de = cands[i].ei - cands[j].ei
+                    val maxDe = if (pending) ds * 2 + 4 else ds + 2
+                    if (de > maxDe && !(cands[j].si in motion.links && cands[i].si in motion.links)) continue
                     val bonus = when {
                         ds == 1 && de == 1 -> 6.0
                         ds == de && ds <= 3 -> 3.0
@@ -782,18 +849,28 @@ object TimelineOrderer {
         }
         chain.reverse()
 
-        // Guard against an isolated single repetitive short word (e.g. "웅") anchoring onto an unrelated old day,
-        // while still allowing a short sign-off at the live tail of verified history (e.g. morning "ㅂㅂ" -> afternoon msgs).
-        if (chain.size == 1 && (!allowShortSingleIfSmall || existing.size > 12)) {
-            val (si, ei) = chain[0]
-            val s = screen[si]
-            val e = existing[ei]
-            val isShort = s.normalizedText.length < 6 && s.replyToText.isEmpty()
-            val timeMatches = s.sentTimeMin != null && s.sentTimeMin == e.sentTimeMin
-            val isLiveTail = ei >= existing.size - 3 && si <= 2 && si < screen.lastIndex
-            if (isShort && !timeMatches && !isLiveTail) return emptyList()
+        // A high alignment score is not date evidence: even consecutive reactions can recur on another day.
+        if (chain.none { (si, ei) -> isDateAnchor(screen[si], existing[ei]) }) {
+            val tracked = chain.any { (si, ei) -> motion.links[si] == existing[ei].id }
+            if (!pending && !(tracked && sConfirmed[chain.first().first])) return emptyList()
+            if (pending && !tracked) return emptyList()
         }
         return chain
+    }
+
+    private fun letterCount(text: String): Int =
+        text.count { it.isLetter() && it !in '\u3130'..'\u318F' && it !in '\u1100'..'\u11FF' }
+
+    internal fun informative(text: String): Boolean = letterCount(text) >= 5
+
+    private fun isDateAnchor(s: ScreenTimelineNode, e: ExistingTimelineNode): Boolean {
+        if (s.sourceHash == e.sourceHash) return informative(s.normalizedText) || informative(s.replyToText)
+        if (!informative(s.normalizedText) || !informative(e.normalizedText)) return false
+        val core = hangulCore(s.normalizedText)
+        val eCore = hangulCore(e.normalizedText)
+        if (core.length >= 5 && core == eCore) return true
+        return min(core.length, eCore.length) >= 6 &&
+            fuzzyCoreSimilarity(core, bigrams(core), eCore, bigrams(eCore)) >= 0.84
     }
 
     /**
@@ -874,7 +951,7 @@ object TimelineOrderer {
      * Identifies redundant/identical duplicate message IDs within a chronologically ordered list
      * (verified chatroom history or a single pending batch). Keeps the highest-quality copy
      * (translated > has timestamp > has reply context > cleaner OCR text) while preserving
-     * legitimate repeated messages sent on different days or > 2 minutes apart.
+     * short reactions, different replies, and messages captured together.
      */
     fun findDuplicateMessageIds(
         nodes: List<DedupeCandidate>,
@@ -910,9 +987,12 @@ object TimelineOrderer {
             for (k in kept.size - 1 downTo start) {
                 val prev = kept[k]
                 if (prev.node.sentDate != n.sentDate) continue
+                if (!informative(n.normalizedText) || !informative(prev.node.normalizedText)) continue
+                if (n.createdAtMs != null && n.createdAtMs == prev.node.createdAtMs) continue
+                if (n.replyToText.substringBefore("（") != prev.node.replyToText.substringBefore("（")) continue
                 val t1 = prev.node.sentTimeMin
                 val t2 = n.sentTimeMin
-                if (t1 != null && t2 != null && abs(t1 - t2) > 2) continue
+                if (t1 != null && t2 != null && t1 != t2) continue
 
                 val exactHash = prev.node.sourceHash.isNotEmpty() && prev.node.sourceHash == n.sourceHash
                 val exactCore = core.length >= 2 && core == prev.core

@@ -4,9 +4,12 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 
 class SettingsStore(context: Context) {
     private val appCtx = context.applicationContext
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val prefs: SharedPreferences =
         appCtx.getSharedPreferences("contextlens_prefs", Context.MODE_PRIVATE)
 
@@ -35,41 +38,97 @@ class SettingsStore(context: Context) {
         return m
     }
 
-    fun load(): RuntimeSettings = RuntimeSettings(
-        apiKey = securePrefs.getString("deepseek_api_key", "") ?: "",
-        apiBaseUrl = (prefs.getString("api_base_url", RuntimeSettings.DEFAULT_BASE_URL) ?: RuntimeSettings.DEFAULT_BASE_URL)
-            .trim().ifEmpty { RuntimeSettings.DEFAULT_BASE_URL },
-        targetLanguage = prefs.getString("target_language", "繁體中文（書面語）") ?: "繁體中文（書面語）",
-        userNickname = prefs.getString("user_nickname", "") ?: "",
-        fandomName = prefs.getString("fandom_name", "") ?: "",
-        liteModel = migrateModel(prefs.getString("lite_model", RuntimeSettings.DEFAULT_MODEL)),
-        standardModel = migrateModel(prefs.getString("standard_model", RuntimeSettings.DEFAULT_MODEL)),
-        strongModel = migrateModel(prefs.getString("strong_model", RuntimeSettings.DEFAULT_MODEL)),
-        strongReasoningEffort = if (!prefs.getBoolean("effort_fast_migrated_v1", false)) {
-            prefs.edit().putBoolean("effort_fast_migrated_v1", true).putString("strong_reasoning_effort", "none").apply()
-            "none"
+    fun load(): RuntimeSettings {
+        val baseUrl = (prefs.getString("api_base_url", RuntimeSettings.DEFAULT_BASE_URL) ?: RuntimeSettings.DEFAULT_BASE_URL)
+            .trim().ifEmpty { RuntimeSettings.DEFAULT_BASE_URL }
+        val rawProfilesJson = securePrefs.getString("api_profiles_json", null)
+        val parsedProfiles: List<ApiKeyProfile> = if (!rawProfilesJson.isNullOrBlank()) {
+            runCatching {
+                json.decodeFromString(ListSerializer(ApiKeyProfile.serializer()), rawProfilesJson)
+            }.getOrDefault(emptyList())
         } else {
-            (prefs.getString("strong_reasoning_effort", "none") ?: "none")
-                .lowercase().takeIf { it in VALID_EFFORTS } ?: "none"
-        },
-        enableModelRouting = prefs.getBoolean("enable_model_routing", true),
-        enableNormalization = prefs.getBoolean("enable_normalization", true),
-        enableHashCache = prefs.getBoolean("enable_hash_cache", true),
-        preserveEmojis = prefs.getBoolean("preserve_emojis", true),
-        requireHangul = prefs.getBoolean("require_hangul", true),
-        contextWindowSize = prefs.getInt("context_window_size", 14),
-        displayMode = runCatching {
-            OverlayDisplayMode.valueOf(prefs.getString("display_mode", OverlayDisplayMode.OVERLAY.name) ?: OverlayDisplayMode.OVERLAY.name)
-        }.getOrDefault(OverlayDisplayMode.OVERLAY),
-        activeGlossaryId = prefs.getString("active_glossary_id", "korean_casual_v1") ?: "korean_casual_v1",
-    )
+            emptyList()
+        }
+        val legacySingle = (securePrefs.getString("deepseek_api_key", "") ?: "").trim()
+        val profiles = if (parsedProfiles.isNotEmpty()) {
+            parsedProfiles
+        } else if (legacySingle.isNotEmpty()) {
+            listOf(
+                ApiKeyProfile(
+                    id = "deepseek_default",
+                    label = "DeepSeek",
+                    providerId = "deepseek",
+                    protocol = ApiProtocol.OPENAI,
+                    endpoint = if (baseUrl.endsWith("/chat/completions")) baseUrl else "${baseUrl.trimEnd('/')}/chat/completions",
+                    apiKey = legacySingle,
+                    model = migrateModel(prefs.getString("standard_model", RuntimeSettings.DEFAULT_MODEL)),
+                )
+            )
+        } else {
+            emptyList()
+        }
+        val savedActiveId = prefs.getString("active_api_profile_id", "") ?: ""
+        val activeId = profiles.firstOrNull { it.id == savedActiveId }?.id
+            ?: profiles.firstOrNull()?.id.orEmpty()
+        val active = profiles.firstOrNull { it.id == activeId }
+
+        return RuntimeSettings(
+            apiKey = active?.apiKey.orEmpty(),
+            apiProfiles = profiles,
+            activeApiProfileId = activeId,
+            apiBaseUrl = active?.endpoint?.ifBlank { baseUrl } ?: baseUrl,
+            targetLanguage = prefs.getString("target_language", "繁體中文（書面語）") ?: "繁體中文（書面語）",
+            userNickname = prefs.getString("user_nickname", "") ?: "",
+            fandomName = prefs.getString("fandom_name", "") ?: "",
+            liteModel = migrateModel(prefs.getString("lite_model", RuntimeSettings.DEFAULT_MODEL)),
+            standardModel = migrateModel(prefs.getString("standard_model", RuntimeSettings.DEFAULT_MODEL)),
+            strongModel = migrateModel(prefs.getString("strong_model", RuntimeSettings.DEFAULT_MODEL)),
+            strongReasoningEffort = if (!prefs.getBoolean("effort_fast_migrated_v1", false)) {
+                prefs.edit().putBoolean("effort_fast_migrated_v1", true).putString("strong_reasoning_effort", "none").apply()
+                "none"
+            } else {
+                (prefs.getString("strong_reasoning_effort", "none") ?: "none")
+                    .lowercase().takeIf { it in VALID_EFFORTS } ?: "none"
+            },
+            enableModelRouting = prefs.getBoolean("enable_model_routing", true),
+            enableNormalization = prefs.getBoolean("enable_normalization", true),
+            enableHashCache = prefs.getBoolean("enable_hash_cache", true),
+            preserveEmojis = prefs.getBoolean("preserve_emojis", true),
+            requireHangul = prefs.getBoolean("require_hangul", true),
+            recordIncludeOverlays = prefs.getBoolean("record_include_overlays", false),
+            contextWindowSize = prefs.getInt("context_window_size", 14),
+            displayMode = runCatching {
+                OverlayDisplayMode.valueOf(prefs.getString("display_mode", OverlayDisplayMode.OVERLAY.name) ?: OverlayDisplayMode.OVERLAY.name)
+            }.getOrDefault(OverlayDisplayMode.OVERLAY),
+            activeGlossaryId = prefs.getString("active_glossary_id", "korean_casual_v1") ?: "korean_casual_v1",
+        )
+    }
 
     fun save(settings: RuntimeSettings) {
-        securePrefs.edit().putString("deepseek_api_key", settings.apiKey.trim()).apply()
+        val cleanedProfiles = settings.apiProfiles
+            .map {
+                it.copy(
+                    label = it.label.trim().ifEmpty { ProviderPresets.find(it.providerId).label },
+                    endpoint = it.endpoint.trim(),
+                    apiKey = it.apiKey.trim(),
+                    model = it.model.trim(),
+                )
+            }
+            .filter { it.apiKey.isNotEmpty() }
+        val activeId = cleanedProfiles.firstOrNull { it.id == settings.activeApiProfileId }?.id
+            ?: cleanedProfiles.firstOrNull()?.id.orEmpty()
+        val active = cleanedProfiles.firstOrNull { it.id == activeId }
+
+        val serialized = json.encodeToString(ListSerializer(ApiKeyProfile.serializer()), cleanedProfiles)
+        securePrefs.edit()
+            .putString("api_profiles_json", serialized)
+            .putString("deepseek_api_key", active?.apiKey ?: settings.apiKey.trim())
+            .apply()
         val effort = settings.strongReasoningEffort.trim().lowercase().takeIf { it in VALID_EFFORTS } ?: "none"
         prefs.edit()
             .putBoolean("effort_fast_migrated_v1", true)
-            .putString("api_base_url", settings.apiBaseUrl.trim().ifEmpty { RuntimeSettings.DEFAULT_BASE_URL })
+            .putString("active_api_profile_id", activeId)
+            .putString("api_base_url", (active?.endpoint?.ifBlank { settings.apiBaseUrl } ?: settings.apiBaseUrl).trim().ifEmpty { RuntimeSettings.DEFAULT_BASE_URL })
             .putString("target_language", settings.targetLanguage.trim().ifEmpty { "繁體中文（書面語）" })
             .putString("user_nickname", settings.userNickname.trim())
             .putString("fandom_name", settings.fandomName.trim())
@@ -82,6 +141,7 @@ class SettingsStore(context: Context) {
             .putBoolean("enable_hash_cache", settings.enableHashCache)
             .putBoolean("preserve_emojis", settings.preserveEmojis)
             .putBoolean("require_hangul", settings.requireHangul)
+            .putBoolean("record_include_overlays", settings.recordIncludeOverlays)
             .putInt("context_window_size", settings.contextWindowSize.coerceIn(2, 30))
             .putString("display_mode", settings.displayMode.name)
             .putString("active_glossary_id", settings.activeGlossaryId)

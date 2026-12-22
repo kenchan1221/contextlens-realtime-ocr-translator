@@ -1442,9 +1442,16 @@ data class DiffStats(val meanDiff: Float, val changedFrac: Float, val scrollDy: 
  */
 class UnmaskedDiffTracker(private val gw: Int = 90, private val gh: Int = 160) {
     private var prev: ByteArray? = null
-    private var prevRowEdge: FloatArray? = null
+    private var prevFineEdge: FloatArray? = null
+    private var prevFineLuma: FloatArray? = null
+    private var prevFineH: Int = 0
 
-    fun reset() { prev = null; prevRowEdge = null }
+    fun reset() {
+        prev = null
+        prevFineEdge = null
+        prevFineLuma = null
+        prevFineH = 0
+    }
 
     fun update(
         bitmap: Bitmap,
@@ -1464,27 +1471,60 @@ class UnmaskedDiffTracker(private val gw: Int = 90, private val gh: Int = 160) {
             val lum = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
             cur[i] = lum.toByte()
         }
-        // Compute 1D vertical edge projection across the chat area for scroll direction estimation
-        val curRowEdge = FloatArray(gh)
-        for (y in 0 until gh) {
-            val off = y * gw
-            var es = 0
-            for (x in 1 until gw) {
-                es += abs((cur[off + x].toInt() and 0xFF) - (cur[off + x - 1].toInt() and 0xFF))
+
+        // High-res 1D vertical projection (stride 2 in Y, 36 cols in X) for exact capture-px scroll tracking (<0.6ms)
+        val bw = bitmap.width
+        val bh = bitmap.height
+        val fineStepY = 2
+        val fineH = max(1, bh / fineStepY)
+        val curFineEdge = FloatArray(fineH)
+        val curFineLuma = FloatArray(fineH)
+        if (bw >= 40 && bh >= 80) {
+            val cols = 36
+            val xStart = (bw * 0.08f).toInt()
+            val xEnd = (bw * 0.92f).toInt().coerceAtLeast(xStart + cols)
+            val xStep = max(1, (xEnd - xStart) / cols)
+            val rowBuf = IntArray(bw)
+            for (fy in 0 until fineH) {
+                val y = fy * fineStepY
+                bitmap.getPixels(rowBuf, 0, bw, 0, y, bw, 1)
+                var prevLum = -1
+                var edgeSum = 0
+                var lumSum = 0
+                var samples = 0
+                var x = xStart
+                while (x < xEnd) {
+                    val c = rowBuf[x]
+                    val lum = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+                    if (prevLum >= 0) edgeSum += abs(lum - prevLum)
+                    prevLum = lum
+                    lumSum += lum
+                    samples++
+                    x += xStep
+                }
+                if (samples > 1) {
+                    curFineEdge[fy] = edgeSum.toFloat() / (samples - 1)
+                    curFineLuma[fy] = lumSum.toFloat() / samples
+                }
             }
-            curRowEdge[y] = es.toFloat() / max(1, gw - 1)
         }
 
         val old = prev
-        val oldEdge = prevRowEdge
+        val oldFineEdge = prevFineEdge
+        val oldFineLuma = prevFineLuma
+        val oldFineH = prevFineH
         if (old == null || origW <= 0 || origH <= 0) {
             prev = cur
-            prevRowEdge = curRowEdge
+            prevFineEdge = curFineEdge
+            prevFineLuma = curFineLuma
+            prevFineH = fineH
             return DiffStats(0f, 0f, 0)
         }
         if (updateBaseline) {
             prev = cur
-            prevRowEdge = curRowEdge
+            prevFineEdge = curFineEdge
+            prevFineLuma = curFineLuma
+            prevFineH = fineH
         }
 
         val sx = gw.toFloat() / origW
@@ -1524,35 +1564,77 @@ class UnmaskedDiffTracker(private val gw: Int = 90, private val gh: Int = 160) {
         return if (count > 50) {
             val meanD = diffSum.toFloat() / count
             val chFrac = changed.toFloat() / count
-            val dy = if (chFrac >= 0.04f && oldEdge != null) estimateVerticalShift(oldEdge, curRowEdge, y0, y1) else 0
-            DiffStats(meanD, chFrac, dy)
+            val dyCapturePx = if (chFrac >= 0.015f && oldFineEdge != null && oldFineLuma != null && oldFineH == fineH) {
+                val fy0 = (fineH * 0.14f).toInt()
+                val fy1 = (fineH * 0.90f).toInt()
+                val fineShift = estimateVerticalShiftFine(oldFineEdge, oldFineLuma, curFineEdge, curFineLuma, fy0, fy1)
+                (fineShift * fineStepY * (origH.toFloat() / max(1, bh))).toInt()
+            } else {
+                0
+            }
+            DiffStats(meanD, chFrac, dyCapturePx)
         } else {
             DiffStats(0f, 0f, 0)
         }
     }
 
-    /** Normalized 1D SAD cross-correlation: positive shift means content moved DOWN (scrolling UP to older msgs). */
-    private fun estimateVerticalShift(prev: FloatArray, cur: FloatArray, y0: Int, y1: Int): Int {
-        val maxShift = 36
-        var bestShift = 0
-        var bestErr = Float.MAX_VALUE
-        var zeroErr = Float.MAX_VALUE
-        for (dy in -maxShift..maxShift) {
+    /**
+     * Coarse-to-fine 1D SAD cross-correlation on combined edge + luma row profiles.
+     * Positive shift means content moved DOWN (scrolling UP to older messages).
+     */
+    private fun estimateVerticalShiftFine(
+        prevEdge: FloatArray,
+        prevLuma: FloatArray,
+        curEdge: FloatArray,
+        curLuma: FloatArray,
+        y0: Int,
+        y1: Int,
+    ): Int {
+        val span = y1 - y0
+        if (span < 40) return 0
+        val maxShift = (span * 0.42f).toInt().coerceAtLeast(24)
+
+        fun scoreAt(dy: Int): Float {
             var sum = 0f
             var n = 0
             for (y in y0 until y1) {
                 val cy = y + dy
                 if (cy in y0 until y1) {
-                    sum += abs(prev[y] - cur[cy])
+                    sum += abs(prevEdge[y] - curEdge[cy]) * 1.4f + abs(prevLuma[y] - curLuma[cy]) * 0.5f
                     n++
                 }
             }
-            if (n < 30) continue
-            val err = sum / n
-            if (dy == 0) zeroErr = err
-            if (err < bestErr) { bestErr = err; bestShift = dy }
+            return if (n < span / 3) Float.MAX_VALUE else sum / n
         }
-        // Require clear improvement over zero shift to avoid noise on jitter/new single bubble
-        return if (abs(bestShift) >= 3 && bestErr < zeroErr * 0.80f) bestShift else 0
+
+        val zeroErr = scoreAt(0)
+        if (zeroErr <= 0.25f) return 0
+
+        // Coarse pass (step 4)
+        var bestCoarse = 0
+        var bestCoarseErr = zeroErr
+        var dy = -maxShift
+        while (dy <= maxShift) {
+            val err = scoreAt(dy)
+            if (err < bestCoarseErr) {
+                bestCoarseErr = err
+                bestCoarse = dy
+            }
+            dy += 4
+        }
+
+        // Fine pass around bestCoarse (step 1)
+        var bestShift = bestCoarse
+        var bestErr = bestCoarseErr
+        val lo = max(-maxShift, bestCoarse - 4)
+        val hi = min(maxShift, bestCoarse + 4)
+        for (fdy in lo..hi) {
+            val err = scoreAt(fdy)
+            if (err < bestErr) {
+                bestErr = err
+                bestShift = fdy
+            }
+        }
+        return if (abs(bestShift) >= 1 && bestErr < zeroErr * 0.78f) bestShift else 0
     }
 }

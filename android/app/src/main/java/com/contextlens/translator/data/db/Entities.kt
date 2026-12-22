@@ -56,6 +56,7 @@ data class MessageEntity(
     val sentTimeMin: Int? = null,       // 0..1439 parsed from HH:mm beside bubble
     val pendingBatchId: Long? = null,   // null = official timeline; non-null = unverified pending batch
     val createdAtMs: Long,
+    val pendingBeforeDate: String? = null, // exclusive upper bound, never a guessed sentDate
 )
 
 @Entity(

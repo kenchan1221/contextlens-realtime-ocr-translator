@@ -1,5 +1,6 @@
 package com.contextlens.translator.service
 
+import androidx.room.withTransaction
 import com.contextlens.translator.data.ContextTurn
 import com.contextlens.translator.data.DetectedBubble
 import com.contextlens.translator.data.DiagnosticLog
@@ -17,6 +18,7 @@ import com.contextlens.translator.data.db.SessionEntity
 import com.contextlens.translator.data.db.TranslationCacheEntity
 import com.contextlens.translator.net.DeepSeekClient
 import com.contextlens.translator.nlp.ArtistNormalizer
+import com.contextlens.translator.nlp.BubbleTracker
 import com.contextlens.translator.nlp.DedupeCandidate
 import com.contextlens.translator.nlp.ExistingTimelineNode
 import com.contextlens.translator.nlp.GlossaryEngine
@@ -25,6 +27,7 @@ import com.contextlens.translator.nlp.ModelRouter
 import com.contextlens.translator.nlp.ScreenTimelineNode
 import com.contextlens.translator.nlp.ScrollDirection
 import com.contextlens.translator.nlp.TimelineOrderer
+import com.contextlens.translator.nlp.TrackObservation
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -92,6 +95,15 @@ class TranslationCoordinator(
     private val sessionMutex = Mutex()
     private val persistMutex = Mutex()
 
+    private data class LastFrame(val sessionId: Long, val savedAt: Long, val centers: Map<Long, Int>)
+
+    @Volatile
+    private var lastFrame: LastFrame? = null
+    private val bubbleTracker = BubbleTracker()
+
+    private suspend fun <T> writeTimeline(block: suspend () -> T): T =
+        persistMutex.withLock { db.withTransaction(block) }
+
     @Volatile
     var activeSessionId: Long = -1L
         private set
@@ -101,7 +113,8 @@ class TranslationCoordinator(
         private set
 
     fun resetScrollAnchor() {
-        // Kept for service lifecycle compatibility; strict mode relies on dividers/anchors rather than scroll bounds.
+        lastFrame = null
+        bubbleTracker.reset()
     }
 
     suspend fun ensureSession(glossaryId: String): Long = sessionMutex.withLock {
@@ -198,10 +211,10 @@ class TranslationCoordinator(
 
     /** Batch-confirms multiple pending batches to the same date in one tap, ordered by HH:mm & internal rank. */
     suspend fun assignPendingBatchesDate(sessionId: Long, batchIds: List<Long>, targetDate: String): Int =
-        persistMutex.withLock {
+        writeTimeline {
             var total = 0
             for (bid in batchIds.distinct()) {
-                total += promoteBatchLocked(sessionId, bid, targetDate)
+                total += joinBatchLocked(sessionId, bid, targetDate)
             }
             if (total > 0) {
                 db.sessionDao().touchTime(sessionId, System.currentTimeMillis())
@@ -223,22 +236,36 @@ class TranslationCoordinator(
         rawArtistTitle: String = "",
         dateDividers: List<Pair<Int, String>> = emptyList(),
         baselineVerifiedIds: Set<Long> = emptySet(),
+        frameTimeMs: Long = System.currentTimeMillis(),
     ): BurstIngestOutcome {
         if (bubbles.isEmpty()) {
             return BurstIngestOutcome(-1L, "", 0, 0, 0, false)
         }
+        val unclippedCount = bubbles.count { !it.clippedTop && !it.clippedBottom }
+        val filteredBubbles = if (unclippedCount >= 2) {
+            bubbles.filter { b ->
+                val edgeClipped = (b.clippedTop || b.clippedBottom) && b.bbox.h < 320
+                !edgeClipped
+            }
+        } else {
+            bubbles
+        }
+        if (filteredBubbles.isEmpty()) {
+            return BurstIngestOutcome(-1L, "", 0, 0, 0, false)
+        }
+
         val pack = glossaryEngine.currentPack()
         val normalizer = glossaryEngine.normalizer()
         val profileFp = glossaryEngine.fingerprint(settings)
         val (sessionId, artistName) = resolveArtistSession(rawArtistTitle, pack.id)
-        val now = System.currentTimeMillis()
+        val now = frameTimeMs
 
         val results = linkedMapOf<String, TranslationResult>()
         val normalizedMap = mutableMapOf<String, String>()
         val normalizedReplyMap = mutableMapOf<String, String>()
         var prevSource = ""
 
-        for (b in bubbles) {
+        for (b in filteredBubbles) {
             val normRes = normalizer.normalize(b.ocrText, enabled = settings.enableNormalization)
             val normReply = if (b.replyToText.isNotBlank()) {
                 normalizer.normalize(b.replyToText, enabled = settings.enableNormalization).normalized
@@ -278,7 +305,7 @@ class TranslationCoordinator(
 
         val stats = persistScreenTimeline(
             sessionId = sessionId,
-            bubbles = bubbles,
+            bubbles = filteredBubbles,
             results = results,
             normalizedMap = normalizedMap,
             normalizedReplyMap = normalizedReplyMap,
@@ -309,7 +336,7 @@ class TranslationCoordinator(
         chunkSize: Int = 18,
         onProgress: (suspend (done: Int, total: Int, artistName: String) -> Unit)? = null,
     ): BgTranslateOutcome {
-        if (sessionIds.isEmpty() || settings.apiKey.isBlank()) {
+        if (sessionIds.isEmpty() || !settings.hasAnyApiKey) {
             return BgTranslateOutcome(0, 0, 0)
         }
         val pack = glossaryEngine.currentPack()
@@ -616,7 +643,11 @@ class TranslationCoordinator(
                 val srcVerified = db.messageDao().allVerifiedAsc(sourceSessionId)
                 val dstVerified = db.messageDao().allVerifiedAsc(targetSessionId)
                 val seen = hashSetOf<String>()
-                fun dedupeKey(m: MessageEntity): String = "${m.sourceHash}|${m.sentDate.orEmpty()}|${m.sentTimeMin ?: -1}"
+                fun dedupeKey(m: MessageEntity): String = if (TimelineOrderer.informative(m.normalizedText)) {
+                    "${m.sourceHash}|${m.sentDate.orEmpty()}|${m.sentTimeMin ?: -1}"
+                } else {
+                    "row:${m.id}"
+                }
                 val combined = mutableListOf<MessageEntity>()
                 for (m in dstVerified) {
                     if (seen.add(dedupeKey(m))) combined.add(m) else db.messageDao().deleteById(m.id)
@@ -938,7 +969,7 @@ class TranslationCoordinator(
         glossaryId: String,
         allowBlankTranslation: Boolean = false,
         baselineVerifiedIds: Set<Long> = emptySet(),
-    ): PersistStats = persistMutex.withLock {
+    ): PersistStats = writeTimeline {
         val quoteTransByReplyId = hashMapOf<String, String>()
         val pairedQuoteIds = hashSetOf<String>()
         for (i in 0 until bubbles.size - 1) {
@@ -956,7 +987,7 @@ class TranslationCoordinator(
             val tr = results[b.id]
             b.id !in pairedQuoteIds && tr != null && (allowBlankTranslation || tr.translation.isNotBlank())
         }
-        if (visible.isEmpty()) return@withLock PersistStats(0, 0, 0, false)
+        if (visible.isEmpty()) return@writeTimeline PersistStats(0, 0, 0, false)
 
         val verified = db.messageDao().allVerifiedAsc(sessionId).map { it.toTimelineNode() }
         val pendingAll = db.messageDao().allPendingAsc(sessionId)
@@ -965,9 +996,27 @@ class TranslationCoordinator(
             .groupBy { it.pendingBatchId!! }
             .mapValues { (_, list) -> list.map { it.toTimelineNode() } }
 
-        val screenNodes = visible.mapIndexed { idx, b ->
+        val observations = visible.mapIndexed { idx, b ->
             val norm = normalizedMap[b.id].orEmpty().ifBlank { b.ocrText }
             val normReply = normalizedReplyMap[b.id].orEmpty()
+            TrackObservation(
+                screenIndex = idx,
+                centerY = (b.bbox.top + b.bbox.bottom) / 2,
+                height = b.bbox.h,
+                sourceText = b.ocrText,
+                normalizedText = norm,
+                replyToText = normReply,
+                sentTimeMin = b.sentTimeMin,
+                clipped = b.clippedTop || b.clippedBottom,
+                isQuoteCard = b.isQuoteCard,
+            )
+        }
+        val trackRes = bubbleTracker.trackFrame(sessionId, saveNow, observations)
+
+        val screenNodes = visible.mapIndexed { idx, b ->
+            val cons = trackRes.consensus[idx]
+            val norm = cons.normalizedText.ifBlank { normalizedMap[b.id].orEmpty().ifBlank { b.ocrText } }
+            val normReply = cons.replyToText.ifBlank { normalizedReplyMap[b.id].orEmpty() }
             ScreenTimelineNode(
                 index = idx,
                 sourceHash = GlossaryEngine.sha1Hex("$norm|$normReply").take(16),
@@ -979,22 +1028,27 @@ class TranslationCoordinator(
         }
 
         val nextBatchId = maxOf(saveNow, db.messageDao().maxPendingBatchId() + 1L)
+        val previous = lastFrame?.takeIf { it.sessionId == sessionId && saveNow - it.savedAt in 0..3_000L }
         val plan = TimelineOrderer.planStrict(
             verified = verified,
             pendingByBatch = pendingByBatch,
             screen = screenNodes,
             dateDividers = dateDividers,
             nextNewBatchId = nextBatchId,
+            previousCenters = previous?.centers.orEmpty(),
+            trackedLinks = trackRes.linkedRowIds,
         )
         DiagnosticLog.log(
             "TIMELINE",
             "sid=$sessionId ver=${verified.size} pendBatches=${pendingByBatch.size} divs=$dateDividers " +
+                "dy=${trackRes.estimatedDy} tracked=${trackRes.linkedRowIds.size} upg=${trackRes.upgrades.size} " +
                 "screen=${screenNodes.map { "(y=${it.centerY},t=${ArtistNormalizer.formatTimeMin(it.sentTimeMin)},'${it.normalizedText.take(12)}')" }} " +
                 "-> vMatch=${plan.verifiedMatched.size} vIns=${plan.verifiedInserted.map { "${it.screenIndex}@${it.sentDate}" }} " +
                 "promo=${plan.batchesToPromote.map { "${it.batchId}->${it.resolvedDate}" }} " +
-                "pBatch=${plan.targetPendingBatchId} pIns=${plan.pendingInserted.size}"
+                "pBatch=${plan.pendingBatches.map { it.batchId }} pIns=${plan.pendingInserted.size}"
         )
 
+        val screenIds = LongArray(screenNodes.size)
         suspend fun insertPlacement(
             screenIdx: Int,
             orderRank: Double,
@@ -1002,10 +1056,12 @@ class TranslationCoordinator(
             dateConfirmed: Boolean,
             sentTimeMin: Int?,
             batchId: Long?,
+            beforeDate: String? = null,
         ) {
             val b = visible[screenIdx]
             val sn = screenNodes[screenIdx]
-            val tr = results[b.id] ?: return
+            val cons = trackRes.consensus[screenIdx]
+            val tr = results.getValue(b.id)
             val quoteZh = quoteTransByReplyId[b.id]
             val storedReply = when {
                 sn.replyToText.isBlank() -> ""
@@ -1018,11 +1074,11 @@ class TranslationCoordinator(
             } else {
                 null
             }
-            db.messageDao().insert(
+            screenIds[screenIdx] = db.messageDao().insert(
                 MessageEntity(
                     sessionId = sessionId,
                     sourceHash = sn.sourceHash,
-                    sourceText = b.ocrText,
+                    sourceText = cons.sourceText.ifBlank { b.ocrText },
                     normalizedText = sn.normalizedText,
                     replyToText = storedReply,
                     replyToMessageId = parentId,
@@ -1039,12 +1095,19 @@ class TranslationCoordinator(
                     sentTimeMin = sentTimeMin,
                     pendingBatchId = batchId,
                     createdAtMs = saveNow,
+                    pendingBeforeDate = beforeDate,
                 )
             )
         }
 
-        // 1. Apply verified updates & inserts first so auto-heal can anchor directly onto them
+        for (row in pendingAll) {
+            val newBatchId = plan.pendingMoves[row.id] ?: continue
+            db.messageDao().movePendingBatch(row.id, newBatchId, row.orderRank)
+        }
+
+        // Apply placements first to resolve the screen indices used by automatic joins.
         for (m in plan.verifiedMatched) {
+            screenIds[m.screenIndex] = m.existingId
             if (m.metadataChanged) {
                 db.messageDao().updateTimestamp(m.existingId, m.updatedSentDate, m.updatedDateConfirmed, m.updatedSentTimeMin)
             }
@@ -1056,28 +1119,29 @@ class TranslationCoordinator(
             renumberVerifiedLocked(sessionId)
         }
 
-        // 2. Auto-heal any pending batches that just touched a verified divider or anchor
         var healedTotal = 0
         for (promo in plan.batchesToPromote) {
-            healedTotal += promoteBatchLocked(sessionId, promo.batchId, promo.resolvedDate)
+            healedTotal += joinBatchLocked(
+                sessionId, promo.batchId, promo.resolvedDate, linkedIds = promo.linkedIds(screenIds),
+            )
         }
 
-        // 3. Apply unverified pending batch updates & inserts (stitching contiguous unverified pages together)
-        val targetBid = plan.targetPendingBatchId
-        if (targetBid != null) {
-            for (m in plan.pendingMatched) {
+        for (batch in plan.pendingBatches) {
+            val targetBid = batch.batchId
+            for (m in batch.matched) {
+                screenIds[m.screenIndex] = m.existingId
                 if (m.metadataChanged) {
                     db.messageDao().updateTimestamp(m.existingId, null, false, m.updatedSentTimeMin)
                 }
             }
-            for (ins in plan.pendingInserted) {
-                insertPlacement(ins.screenIndex, ins.orderRank, null, false, ins.sentTimeMin, targetBid)
+            for (ins in batch.inserted) {
+                insertPlacement(ins.screenIndex, ins.orderRank, null, false, ins.sentTimeMin, targetBid, batch.beforeDate)
             }
-            // Merge any secondary pending batches bridged by this screen into targetBid
-            for (secBid in plan.pendingBatchesToMerge) {
-                mergePendingBatchesLocked(sessionId, secBid, targetBid)
+            for (source in batch.mergeFrom) {
+                joinBatchLocked(sessionId, source.batchId, null, targetBid, source.linkedIds(screenIds))
             }
-            if (plan.pendingNeedsRenumber || plan.pendingBatchesToMerge.isNotEmpty()) {
+            batch.beforeDate?.let { db.messageDao().constrainPendingBatch(sessionId, targetBid, it) }
+            if (batch.needsRenumber && batch.mergeFrom.isEmpty()) {
                 val batchRows = db.messageDao().pendingByBatchAsc(sessionId, targetBid)
                 batchRows.forEachIndexed { idx, row ->
                     db.messageDao().updateRank(row.id, (idx + 1) * TimelineOrderer.RANK_STEP)
@@ -1085,12 +1149,26 @@ class TranslationCoordinator(
             }
         }
 
+        // Apply multi-frame OCR consensus upgrades to already-persisted rows
+        for (upg in trackRes.upgrades) {
+            val newHash = GlossaryEngine.sha1Hex("${upg.normalizedText}|${upg.replyToText}").take(16)
+            db.messageDao().updateOcrConsensus(upg.dbRowId, newHash, upg.sourceText, upg.normalizedText)
+        }
+
+        // The alignment is one-to-one. A second text/window cleanup here would delete
+        // co-visible repeats and re-sort an observed screen using unreliable OCR clocks.
         if (plan.verifiedInserted.isNotEmpty() || plan.pendingInserted.isNotEmpty() || healedTotal > 0) {
-            deduplicateSessionLocked(sessionId)
             db.sessionDao().touch(sessionId, saveNow, glossaryId)
         }
         val hitBaseline = baselineVerifiedIds.isNotEmpty() &&
             plan.verifiedMatched.any { it.existingId in baselineVerifiedIds }
+        lastFrame = LastFrame(sessionId, saveNow, screenNodes.associate { screenIds[it.index] to it.centerY })
+        bubbleTracker.bindRowIds(
+            trackIds = trackRes.trackIds,
+            rowIds = screenIds,
+            persistedSources = trackRes.consensus.map { it.sourceText },
+            persistedNormalized = screenNodes.map { it.normalizedText },
+        )
         PersistStats(plan.verifiedInserted.size, plan.pendingInserted.size, healedTotal, hitBaseline)
     }
 
@@ -1158,16 +1236,26 @@ class TranslationCoordinator(
         sentDate = sentDate,
         dateConfirmed = dateConfirmed,
         sentTimeMin = sentTimeMin,
+        createdAtMs = createdAtMs,
     )
 
-    private suspend fun promoteBatchLocked(sessionId: Long, batchId: Long, targetDate: String): Int {
+    private suspend fun joinBatchLocked(
+        sessionId: Long,
+        batchId: Long,
+        targetDate: String?,
+        targetBatchId: Long? = null,
+        linkedIds: Map<Long, Long>? = null,
+    ): Int {
+        require((targetDate == null) != (targetBatchId == null))
         val batch = db.messageDao().pendingByBatchAsc(sessionId, batchId)
         if (batch.isEmpty()) return 0
-        val verified = db.messageDao().allVerifiedAsc(sessionId)
+        val destination = if (targetBatchId == null) db.messageDao().allVerifiedAsc(sessionId)
+        else db.messageDao().pendingByBatchAsc(sessionId, targetBatchId)
         val promo = TimelineOrderer.planBatchPromotion(
-            verified = verified.map { it.toTimelineNode() },
+            verified = destination.map { it.toTimelineNode() },
             batch = batch.map { it.toTimelineNode() },
             targetDate = targetDate,
+            linkedIds = linkedIds,
         )
         for (dupId in promo.duplicateBatchIds) {
             db.messageDao().deleteById(dupId)
@@ -1175,33 +1263,13 @@ class TranslationCoordinator(
         val batchIdSet = batch.map { it.id }.toHashSet() - promo.duplicateBatchIds.toSet()
         promo.orderedIds.forEachIndexed { idx, id ->
             val rank = (idx + 1) * TimelineOrderer.RANK_STEP
-            if (id in batchIdSet) {
-                db.messageDao().promoteToVerified(id, targetDate, rank)
-            } else {
-                db.messageDao().updateRank(id, rank)
+            when {
+                id !in batchIdSet -> db.messageDao().updateRank(id, rank)
+                targetBatchId != null -> db.messageDao().movePendingBatch(id, targetBatchId, rank)
+                else -> db.messageDao().promoteToVerified(id, requireNotNull(targetDate), rank)
             }
         }
         return batchIdSet.size
-    }
-
-    private suspend fun mergePendingBatchesLocked(sessionId: Long, sourceBatchId: Long, targetBatchId: Long) {
-        val src = db.messageDao().pendingByBatchAsc(sessionId, sourceBatchId)
-        if (src.isEmpty()) return
-        val dst = db.messageDao().pendingByBatchAsc(sessionId, targetBatchId)
-        val srcMed = TimelineOrderer.robustMedianTime(src.map { it.sentTimeMin })
-        val dstMed = TimelineOrderer.robustMedianTime(dst.map { it.sentTimeMin })
-        val promo = TimelineOrderer.planBatchPromotion(
-            verified = dst.map { it.toTimelineNode() },
-            batch = src.map { it.toTimelineNode() },
-            targetDate = if (srcMed != null && dstMed != null && srcMed < dstMed) "1970-01-01" else "2099-01-01",
-        )
-        for (dupId in promo.duplicateBatchIds) db.messageDao().deleteById(dupId)
-        val srcSet = src.map { it.id }.toHashSet() - promo.duplicateBatchIds.toSet()
-        promo.orderedIds.forEachIndexed { idx, id ->
-            val rank = (idx + 1) * TimelineOrderer.RANK_STEP
-            if (id in srcSet) db.messageDao().movePendingBatch(id, targetBatchId, rank)
-            else db.messageDao().updateRank(id, rank)
-        }
     }
 
     private suspend fun renumberVerifiedLocked(sessionId: Long) {
@@ -1220,6 +1288,7 @@ class TranslationCoordinator(
         sentDate = sentDate,
         dateConfirmed = dateConfirmed,
         sentTimeMin = sentTimeMin,
+        pendingBeforeDate = pendingBeforeDate,
     )
 
     private fun decodeNotes(raw: String): List<SlangNote> =

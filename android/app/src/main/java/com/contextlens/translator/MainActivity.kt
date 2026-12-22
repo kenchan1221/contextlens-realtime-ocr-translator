@@ -107,7 +107,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.contextlens.translator.data.ApiKeyProfile
+import com.contextlens.translator.data.ApiProtocol
 import com.contextlens.translator.data.DiagnosticLog
+import com.contextlens.translator.data.ProviderPresets
 import com.contextlens.translator.data.OverlayDisplayMode
 import com.contextlens.translator.data.RuntimeSettings
 import com.contextlens.translator.data.SlangNote
@@ -336,6 +339,7 @@ private fun ContextLensRoot(app: ContextLensApp) {
                     isPaused = overlayState.isPaused,
                     isKeyboardOpen = overlayState.isKeyboardOpen,
                     isBurstCapturing = overlayState.isBurstCapturing,
+                    isScreenRecording = overlayState.isScreenRecording,
                     burstCapturedCount = overlayState.burstCapturedCount,
                     bgTranslateDone = overlayState.bgTranslateDone,
                     bgTranslateTotal = overlayState.bgTranslateTotal,
@@ -395,6 +399,7 @@ private fun ContextLensRoot(app: ContextLensApp) {
                 3 -> SettingsTab(
                     initial = settings,
                     cacheCount = cacheCount,
+                    onTestProfile = { prof, cur -> app.llmClient.testConnection(prof, cur) },
                     onSave = { updated ->
                         settings = updated
                         app.settingsStore.save(updated)
@@ -420,6 +425,7 @@ private fun HomeTab(
     isPaused: Boolean,
     isKeyboardOpen: Boolean,
     isBurstCapturing: Boolean,
+    isScreenRecording: Boolean,
     burstCapturedCount: Int,
     bgTranslateDone: Int,
     bgTranslateTotal: Int,
@@ -455,6 +461,7 @@ private fun HomeTab(
                 Text(
                     text = when {
                         isRunning && isBurstCapturing -> "● 純掃描記錄中（已收錄 $burstCapturedCount 則，不打 API）"
+                        isRunning && isScreenRecording -> "● 螢幕錄影中（存到「影片 / ContextLens」）"
                         isRunning && bgTranslateTotal > 0 -> "⚡ 背景批次翻譯中（$bgTranslateDone / $bgTranslateTotal）"
                         isRunning && isPaused -> "⏸ 已暫停（可於頂部通知點「開啟」）"
                         isRunning && isKeyboardOpen -> "⌨ 鍵盤開啟中（點懸浮球「韓」翻回覆）"
@@ -463,6 +470,7 @@ private fun HomeTab(
                     },
                     color = when {
                         isRunning && isBurstCapturing -> Color(0xFF10B981)
+                        isRunning && isScreenRecording -> Color(0xFFF43F5E)
                         isRunning && bgTranslateTotal > 0 -> Color(0xFF60A5FA)
                         isRunning && isPaused -> Color(0xFFF5B963)
                         isRunning && isKeyboardOpen -> Color(0xFFA78BFA)
@@ -548,7 +556,8 @@ private fun HomeTab(
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("懸浮球與鍵盤回覆手勢", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                Text("• 點一下懸浮球：展開浮動功能表（暫停／開啟翻譯、極速純掃描、韓文回覆助手、結束服務）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 點一下懸浮球：展開浮動功能表（暫停／開啟翻譯、極速純掃描、錄影、韓文回覆助手、結束服務）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("• 錄影：只錄畫面、不錄音，存到手機「影片 / ContextLens」，不會上傳", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("• 開啟鍵盤時：自動暫停翻譯並收起覆蓋，懸浮球變紫色「韓」；點一下直接依上下文翻成親切自然韓文並自動複製，點鍵盤剪貼簿即可貼上", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("• 極速純掃描中：懸浮球變綠色計數，正常速度滑動不打 API，撞到上次紀錄時震動提示「✓」，再點一下立即背景大包裝翻譯", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("• 長按懸浮球／點擊氣泡：暫時偷看韓文原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1628,11 +1637,31 @@ private fun ArtistRoomDetail(
 private fun SettingsTab(
     initial: RuntimeSettings,
     cacheCount: Int,
+    onTestProfile: suspend (ApiKeyProfile, RuntimeSettings) -> Pair<Boolean, String>,
     onSave: (RuntimeSettings) -> Unit,
     onClearCache: () -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var s by remember(initial) { mutableStateOf(initial) }
-    var showKey by remember { mutableStateOf(false) }
+    var showKeys by remember { mutableStateOf(false) }
+    var editingProfile by remember { mutableStateOf<ApiKeyProfile?>(null) }
+    var isNewProfile by remember { mutableStateOf(false) }
+
+    fun maskKey(k: String): String {
+        val t = k.trim()
+        if (showKeys) return t
+        return if (t.length <= 10) "••••••••" else "${t.take(6)}••••${t.takeLast(4)}"
+    }
+
+    fun selectProfile(profile: ApiKeyProfile) {
+        val updated = s.copy(
+            activeApiProfileId = profile.id,
+            apiKey = profile.apiKey,
+            apiBaseUrl = profile.endpoint.ifBlank { s.apiBaseUrl },
+        )
+        s = updated
+        onSave(updated)
+    }
 
     Column(
         modifier = Modifier
@@ -1641,25 +1670,121 @@ private fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("DeepSeek API 與個人化", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-        OutlinedTextField(
-            value = s.apiKey,
-            onValueChange = { s = s.copy(apiKey = it) },
-            label = { Text("DEEPSEEK_API_KEY（本機加密儲存）") },
-            singleLine = true,
-            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-                TextButton(onClick = { showKey = !showKey }) { Text(if (showKey) "隱藏" else "顯示", fontSize = 11.sp) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("API 金鑰與供應商（${s.apiProfiles.size} 組 · 加密儲存）", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            if (s.apiProfiles.isNotEmpty()) {
+                TextButton(onClick = { showKeys = !showKeys }) {
+                    Text(if (showKeys) "隱藏金鑰" else "顯示金鑰", fontSize = 11.sp)
+                }
+            }
+        }
+        Text(
+            text = "可儲存多組供應商（DeepSeek / Qwen / Kimi / OpenAI / Gemini / Anthropic / Fugu / 自訂），點選即切換，系統永遠只會使用你目前選中的那一組。",
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (s.apiProfiles.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                s.apiProfiles.forEach { prof ->
+                    val isActive = prof.id == s.activeApiProfileId || (s.activeApiProfileId.isEmpty() && prof == s.apiProfiles.first())
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (isActive) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                            }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectProfile(prof) },
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = if (isActive) "● ${prof.label}" else prof.label,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = prof.protocol.label,
+                                        fontSize = 10.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                val modelInfo = prof.model.ifBlank { "沿用下方路由模型" }
+                                Text(
+                                    text = "$modelInfo · ${maskKey(prof.apiKey)}",
+                                    fontSize = 11.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    isNewProfile = false
+                                    editingProfile = prof
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) { Text("編輯", fontSize = 11.5.sp) }
+                            IconButton(
+                                onClick = {
+                                    val kept = s.apiProfiles.filterNot { it.id == prof.id }
+                                    val nextActive = if (s.activeApiProfileId == prof.id) kept.firstOrNull() else kept.firstOrNull { it.id == s.activeApiProfileId }
+                                    val updated = s.copy(
+                                        apiProfiles = kept,
+                                        activeApiProfileId = nextActive?.id.orEmpty(),
+                                        apiKey = nextActive?.apiKey.orEmpty(),
+                                        apiBaseUrl = nextActive?.endpoint?.ifBlank { s.apiBaseUrl } ?: s.apiBaseUrl,
+                                    )
+                                    s = updated
+                                    onSave(updated)
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.Filled.Delete, contentDescription = "刪除", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        OutlinedButton(
+            onClick = {
+                val preset = ProviderPresets.ALL.first()
+                isNewProfile = true
+                editingProfile = ApiKeyProfile(
+                    id = "prof_${System.currentTimeMillis()}",
+                    label = preset.label,
+                    providerId = preset.id,
+                    protocol = preset.protocol,
+                    endpoint = preset.defaultEndpoint,
+                    apiKey = "",
+                    model = preset.defaultModel,
+                )
             },
             modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = s.apiBaseUrl,
-            onValueChange = { s = s.copy(apiBaseUrl = it) },
-            label = { Text("API Base URL（OpenAI 相容）") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
+        ) {
+            Text("＋ 新增 API 金鑰／供應商")
+        }
+
+        HorizontalDivider()
+        Text("個人化與語言", fontWeight = FontWeight.Bold, fontSize = 15.sp)
         OutlinedTextField(
             value = s.targetLanguage,
             onValueChange = { s = s.copy(targetLanguage = it) },
@@ -1689,6 +1814,7 @@ private fun SettingsTab(
         SwitchRow("SQLite 本地雜湊快取（避免重複計費）", s.enableHashCache) { s = s.copy(enableHashCache = it) }
         SwitchRow("本機保留彩色 Emoji（不上傳圖片）", s.preserveEmojis) { s = s.copy(preserveEmojis = it) }
         SwitchRow("僅翻譯含韓文字元之氣泡", s.requireHangul) { s = s.copy(requireHangul = it) }
+        SwitchRow("錄影包含翻譯與懸浮球（關閉＝僅錄原畫面）", s.recordIncludeOverlays) { s = s.copy(recordIncludeOverlays = it) }
 
         Text("滑動視窗上下文則數：${s.contextWindowSize}", fontSize = 13.sp)
         Slider(
@@ -1712,13 +1838,169 @@ private fun SettingsTab(
             }
         }
 
-        Button(onClick = { onSave(s) }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+        Button(
+            onClick = { onSave(s) },
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) {
             Text("儲存設定", fontWeight = FontWeight.Bold)
         }
         OutlinedButton(onClick = onClearCache, modifier = Modifier.fillMaxWidth()) {
             Text("清除翻譯快取（目前 $cacheCount 筆）")
         }
         Spacer(Modifier.height(12.dp))
+    }
+
+    val editTarget = editingProfile
+    if (editTarget != null) {
+        var draft by remember(editTarget.id) { mutableStateOf(editTarget) }
+        var showDraftKey by remember(editTarget.id) { mutableStateOf(false) }
+        var testing by remember(editTarget.id) { mutableStateOf(false) }
+        var testStatus by remember(editTarget.id) { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+        AlertDialog(
+            onDismissRequest = { editingProfile = null },
+            title = { Text(if (isNewProfile) "新增 API 金鑰／供應商" else "編輯 API 設定", fontSize = 16.sp) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("選擇供應商預設", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ProviderPresets.ALL.forEach { p ->
+                            FilterChip(
+                                selected = draft.providerId == p.id,
+                                onClick = {
+                                    testStatus = null
+                                    draft = draft.copy(
+                                        providerId = p.id,
+                                        label = p.label,
+                                        protocol = p.protocol,
+                                        endpoint = p.defaultEndpoint,
+                                        model = p.defaultModel,
+                                    )
+                                },
+                                label = { Text(p.label, fontSize = 11.5.sp) },
+                            )
+                        }
+                    }
+
+                    Text("API 協議（Call 法）", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ApiProtocol.entries.forEach { proto ->
+                            FilterChip(
+                                selected = draft.protocol == proto,
+                                onClick = { draft = draft.copy(protocol = proto) },
+                                label = { Text(proto.label, fontSize = 11.sp) },
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = draft.label,
+                        onValueChange = { draft = draft.copy(label = it) },
+                        label = { Text("顯示名稱（如 DeepSeek、我的 Qwen）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = draft.apiKey,
+                        onValueChange = { draft = draft.copy(apiKey = it) },
+                        label = { Text("API Key（本機加密儲存）") },
+                        singleLine = true,
+                        visualTransformation = if (showDraftKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { showDraftKey = !showDraftKey }) {
+                                Text(if (showDraftKey) "隱藏" else "顯示", fontSize = 11.sp)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = draft.endpoint,
+                        onValueChange = { draft = draft.copy(endpoint = it) },
+                        label = { Text("Endpoint URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = draft.model,
+                        onValueChange = { draft = draft.copy(model = it) },
+                        label = { Text("模型名稱（如 qwen3.8-flash / gemini-4-neon / deepseek-flash）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            enabled = !testing && draft.apiKey.isNotBlank(),
+                            onClick = {
+                                testing = true
+                                testStatus = null
+                                scope.launch {
+                                    val res = onTestProfile(draft, s)
+                                    testStatus = res
+                                    testing = false
+                                }
+                            },
+                        ) {
+                            Text(if (testing) "測試中…" else "測試連線", fontSize = 12.sp)
+                        }
+                        testStatus?.let { (ok, msg) ->
+                            Text(
+                                text = msg,
+                                fontSize = 11.sp,
+                                color = if (ok) Color(0xFF34D399) else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = draft.apiKey.isNotBlank(),
+                    onClick = {
+                        val cleaned = draft.copy(
+                            label = draft.label.trim().ifEmpty { ProviderPresets.find(draft.providerId).label },
+                            endpoint = draft.endpoint.trim(),
+                            apiKey = draft.apiKey.trim(),
+                            model = draft.model.trim(),
+                        )
+                        val nextList = if (isNewProfile) {
+                            s.apiProfiles + cleaned
+                        } else {
+                            s.apiProfiles.map { if (it.id == cleaned.id) cleaned else it }
+                        }
+                        val activeId = if (isNewProfile || s.activeApiProfileId.isEmpty() || s.activeApiProfileId == cleaned.id) {
+                            cleaned.id
+                        } else {
+                            s.activeApiProfileId
+                        }
+                        val active = nextList.firstOrNull { it.id == activeId } ?: cleaned
+                        val updated = s.copy(
+                            apiProfiles = nextList,
+                            activeApiProfileId = active.id,
+                            apiKey = active.apiKey,
+                            apiBaseUrl = active.endpoint.ifBlank { s.apiBaseUrl },
+                        )
+                        s = updated
+                        editingProfile = null
+                        onSave(updated)
+                    },
+                ) { Text("儲存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingProfile = null }) { Text("取消") }
+            },
+        )
     }
 }
 
