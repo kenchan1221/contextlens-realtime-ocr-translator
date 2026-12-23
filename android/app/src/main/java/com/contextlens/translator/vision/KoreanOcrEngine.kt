@@ -17,6 +17,7 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -397,7 +398,13 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
         val high = pct(if (sparse) 0.97f else 0.92f)
         if (high - low < 16) return null // flat/blank patch, skip OCR
 
-        val invert = med < 145
+        val darkSpread = med - low
+        val lightSpread = high - med
+        val invert = if (abs(lightSpread - darkSpread) >= 12) {
+            lightSpread > darkSpread
+        } else {
+            med < 128
+        }
         val span = (high - low).toFloat()
         for (i in px.indices) {
             val norm = (((lums[i] - low) / span) * 255f).roundToInt().coerceIn(0, 255)
@@ -812,6 +819,11 @@ class KoreanOcrEngine(private val cacheMax: Int = 300) {
             if (TRUNCATED_CJK_DAY_RE.containsMatchIn(cleaned)) return null
 
             DATE_DIVIDER_RE.find(cleaned)?.let { m ->
+                if (dowHint == null) {
+                    val trailing = cleaned.substring(m.range.last + 1)
+                        .replace(Regex("[\\s.,·•~\\-()\\[\\]:;!?]+"), "")
+                    if (trailing.isNotEmpty()) return null
+                }
                 val y = m.groupValues[1].toIntOrNull()
                 val mo = m.groupValues[2].toIntOrNull()
                 val d = m.groupValues[3].toIntOrNull()

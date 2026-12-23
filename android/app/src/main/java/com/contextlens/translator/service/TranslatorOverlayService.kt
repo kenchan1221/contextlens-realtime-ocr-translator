@@ -2240,6 +2240,7 @@ class TranslatorOverlayService : Service() {
                     }
                 }
                 if (validBubbles.isEmpty()) continue
+                if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(rawHeaderTitle).isEmpty()) continue
 
                 val res = withContext(Dispatchers.IO) {
                     val packId = app.glossaryEngine.currentPack().id

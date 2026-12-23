@@ -776,7 +776,7 @@ object BubbleDetector {
             for (x in cX0 until cX1) {
                 val c = pixels[off + x]
                 val l = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
-                if (x > cX0 && abs(l - prevL) >= 24) cHits++
+                if (x > cX0 && abs(l - prevL) >= 16) cHits++
                 prevL = l
             }
             var fHits = 0
@@ -800,7 +800,7 @@ object BubbleDetector {
         val maxH = (sw * 0.088f).toInt()
         var ry = 2
         while (ry < chatH - minH) {
-            if (!occupied[ry] && centerEdge[ry] >= 0.045f && flankEdge[ry] <= 0.045f) {
+            if (!occupied[ry] && centerEdge[ry] >= 0.045f) {
                 val start = ry
                 var peakCenter = 0f
                 var flankSum = 0f
@@ -811,7 +811,18 @@ object BubbleDetector {
                 }
                 val bh = ry - start
                 val avgFlank = flankSum / max(1, bh)
-                if (bh in minH..maxH && peakCenter >= 0.055f && avgFlank <= 0.040f) {
+                var bgSum = 0f
+                var bgCnt = 0
+                for (by in max(0, start - 6) until max(0, start - 1)) {
+                    if (!occupied[by]) { bgSum += centerEdge[by]; bgCnt++ }
+                }
+                for (by in min(chatH, ry + 2) until min(chatH, ry + 7)) {
+                    if (!occupied[by]) { bgSum += centerEdge[by]; bgCnt++ }
+                }
+                val localBg = if (bgCnt > 0) bgSum / bgCnt else 0f
+                val cleanFlankPass = avgFlank <= 0.045f
+                val texturedWallpaperPass = bgCnt >= 3 && peakCenter >= localBg + 0.032f
+                if (bh in minH..maxH && peakCenter >= 0.055f && (cleanFlankPass || texturedWallpaperPass)) {
                     // Verify the text is roughly centered (not a left-aligned 'ARTIST name' header)
                     val midOff = (roiSmall.top + start + bh / 2) * sw
                     var leftHalfHits = 0
@@ -821,7 +832,7 @@ object BubbleDetector {
                     for (x in cX0 until cX1) {
                         val c = pixels[midOff + x]
                         val l = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
-                        if (x > cX0 && abs(l - pL) >= 22) {
+                        if (x > cX0 && abs(l - pL) >= 16) {
                             if (x < midX) leftHalfHits++ else rightHalfHits++
                         }
                         pL = l
@@ -829,9 +840,9 @@ object BubbleDetector {
                     if (leftHalfHits >= 2 && rightHalfHits >= 2) {
                         val padY = max(4, (sw * 0.016f).toInt())
                         val rect = BoxRect.fromLtrb(
-                            ((sw * 0.14f) / scale).roundToInt().coerceIn(0, origW - 1),
+                            ((sw * 0.10f) / scale).roundToInt().coerceIn(0, origW - 1),
                             ((roiSmall.top + max(0, start - padY)) / scale).roundToInt().coerceIn(0, origH - 1),
-                            ((sw * 0.86f) / scale).roundToInt().coerceIn(1, origW),
+                            ((sw * 0.90f) / scale).roundToInt().coerceIn(1, origW),
                             ((roiSmall.top + min(chatH, ry + padY)) / scale).roundToInt().coerceIn(1, origH),
                         )
                         if (out.none { abs((it.top + it.bottom) - (rect.top + rect.bottom)) < max(16, rect.h) }) {

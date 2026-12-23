@@ -68,6 +68,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
@@ -113,6 +114,10 @@ import com.contextlens.translator.data.DiagnosticLog
 import com.contextlens.translator.data.ProviderPresets
 import com.contextlens.translator.data.OverlayDisplayMode
 import com.contextlens.translator.data.RuntimeSettings
+import com.contextlens.translator.service.VideoImportEngine
+import com.contextlens.translator.service.VideoImportProgress
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import com.contextlens.translator.data.SlangNote
 import com.contextlens.translator.data.db.MessageEntity
 import com.contextlens.translator.data.db.RoomSummary
@@ -785,6 +790,45 @@ private fun HistoryTab(
     var deleteTarget by remember { mutableStateOf<RoomSummary?>(null) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
 
+    var importJob by remember { mutableStateOf<Job?>(null) }
+    var importProgress by remember { mutableStateOf<VideoImportProgress?>(null) }
+    val videoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importJob?.cancel()
+        importProgress = VideoImportProgress(0, 1, 0, 0, "準備解碼影片…")
+        importJob = scope.launch {
+            try {
+                val curSettings = app.settingsStore.load()
+                val glossaryId = app.glossaryEngine.currentPack().id
+                val outcome = VideoImportEngine.importVideo(
+                    context = ctx,
+                    uri = uri,
+                    coordinator = app.coordinator,
+                    glossaryId = glossaryId,
+                    settings = curSettings,
+                    onProgress = { prog -> importProgress = prog },
+                )
+                val sec = outcome.elapsedMs / 1000.0
+                Toast.makeText(
+                    ctx,
+                    "✓ 影片匯入完成（%.1fs）：新增 %d 則（%d 個聊天室）".format(
+                        sec, outcome.newlyAdded, outcome.touchedSessionIds.size
+                    ),
+                    Toast.LENGTH_LONG,
+                ).show()
+            } catch (_: CancellationException) {
+                Toast.makeText(ctx, "已取消影片匯入", Toast.LENGTH_SHORT).show()
+            } catch (err: Throwable) {
+                Toast.makeText(ctx, "影片匯入失敗：${err.message ?: err.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+            } finally {
+                importProgress = null
+                importJob = null
+            }
+        }
+    }
+
     renameTarget?.let { target ->
         var text by remember(target.id) { mutableStateOf(target.effectiveName) }
         AlertDialog(
@@ -932,8 +976,14 @@ private fun HistoryTab(
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
                 )
-                if (rooms.isNotEmpty()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TextButton(
+                        enabled = importJob == null,
+                        onClick = { videoPickerLauncher.launch(arrayOf("video/*")) },
+                    ) {
+                        Text("匯入影片", fontSize = 12.sp)
+                    }
+                    if (rooms.isNotEmpty()) {
                         TextButton(onClick = {
                             scope.launch {
                                 val (fileName, jsonText) = app.coordinator.exportAllRoomsJson()
@@ -951,6 +1001,45 @@ private fun HistoryTab(
                         TextButton(onClick = { showClearAllConfirm = true }) {
                             Text("清空全部", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                         }
+                    }
+                }
+            }
+            importProgress?.let { prog ->
+                Spacer(Modifier.height(6.dp))
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "離線解析影片中（${prog.processedFrames}/${prog.totalFrames} 幀）",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            TextButton(
+                                onClick = { importJob?.cancel() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
+                                Text("取消", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = {
+                                if (prog.totalFrames > 0) prog.processedFrames.toFloat() / prog.totalFrames else 0f
+                            },
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        )
+                        Text(
+                            "目前：${prog.currentArtist.ifBlank { "掃描中…" }} · 新增 ${prog.newlyAdded} 則 · ${prog.touchedRooms} 間聊天室",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }

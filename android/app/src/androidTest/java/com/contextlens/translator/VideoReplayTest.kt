@@ -217,6 +217,7 @@ class VideoReplayTest {
                         }
                     }
                     if (validBubbles.isEmpty()) continue
+                    if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(rawHeaderTitle).isEmpty()) continue
 
                     val packId = glossary.currentPack().id
                     val (sid, _) = coordinator.resolveArtistSession(rawHeaderTitle, packId)

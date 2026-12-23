@@ -709,8 +709,16 @@ class ArtistAndTimelineTest {
         // Truncated CJK day missing `日` or washed-out 2nd digit leaving space (`2026年12月2 日` from `20日`) -> must reject
         assertNull(KoreanOcrEngine.parseDateDivider("2026年12月1", today))
         assertNull(KoreanOcrEngine.parseDateDivider("2026年12月2 日", today))
-        // Garbled weekday char after `星期` -> must reject and wait for clean frame
+        // Garbled weekday char after `星期` or OCR-garbled `皇期`/`期`/`星其` -> must reject and wait for clean frame
         assertNull(KoreanOcrEngine.parseDateDivider("2026年12月19日星期太", today))
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月2日皇期E", today))
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月2日期", today))
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月22日星", today))
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月16日星其", today))
+        assertNull(KoreanOcrEngine.parseDateDivider("2026年12月22日星期:", today))
+        // Clean dates without weekday or with valid weekday must still pass
+        assertEquals("2026-12-18", KoreanOcrEngine.parseDateDivider("2026年12月18日", today))
+        assertEquals("2026-12-22", KoreanOcrEngine.parseDateDivider("2026年12月22日星期二,", java.time.LocalDate.of(2026, 12, 22)))
     }
 
     @Test

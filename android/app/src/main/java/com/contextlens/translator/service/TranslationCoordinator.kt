@@ -97,8 +97,17 @@ class TranslationCoordinator(
 
     private data class LastFrame(val sessionId: Long, val savedAt: Long, val centers: Map<Long, Int>)
 
+    private data class UpwardScrollBridge(
+        val sessionId: Long,
+        val ceilingDate: String,
+        val batches: LinkedHashSet<Long>,
+        val lastUpdateMs: Long,
+    )
+
     @Volatile
     private var lastFrame: LastFrame? = null
+    @Volatile
+    private var upwardBridge: UpwardScrollBridge? = null
     private val bubbleTracker = BubbleTracker()
 
     private suspend fun <T> writeTimeline(block: suspend () -> T): T =
@@ -1149,6 +1158,82 @@ class TranslationCoordinator(
             }
         }
 
+        val alreadyPromoted = plan.batchesToPromote.map { it.batchId }.toHashSet()
+        // Continuous upward-scroll sandwich bridge:
+        // If the user scrolled continuously UP past `ceilingDate` (e.g. 2026-12-22), photos/stickers
+        // may split the intervening messages into multiple pending batches before hitting the adjacent
+        // day divider `dLower` (e.g. 2026-12-21, where dLower + 1 day == ceilingDate). Since zero
+        // calendar days exist between adjacent dates, all non-wrapping batches collected strictly
+        // between them belong to `dLower` in reverse-scroll (oldest -> newest) order.
+        var bridge = upwardBridge?.takeIf {
+            it.sessionId == sessionId && saveNow - it.lastUpdateMs in 0..25_000L
+        }
+        if (trackRes.estimatedDy != null && trackRes.estimatedDy < -120) {
+            bridge = null
+        }
+        val sortedDivs = dateDividers.sortedBy { it.first }
+        if (sortedDivs.isNotEmpty()) {
+            if (bridge != null) {
+                val ceilingDt = runCatching { LocalDate.parse(bridge.ceilingDate) }.getOrNull()
+                val lowerMatch = sortedDivs.firstOrNull { (_, ds) ->
+                    val dLower = runCatching { LocalDate.parse(ds) }.getOrNull()
+                    if (dLower == null || ceilingDt == null || !dLower.isBefore(ceilingDt)) return@firstOrNull false
+                    val gapDays = java.time.temporal.ChronoUnit.DAYS.between(dLower, ceilingDt)
+                    gapDays in 1L..3L
+                }
+                if (lowerMatch != null) {
+                    val targetDate = lowerMatch.second
+                    val dLower = LocalDate.parse(targetDate)
+                    val gapDays = java.time.temporal.ChronoUnit.DAYS.between(dLower, ceilingDt!!)
+                    val candidateBatches = bridge.batches.reversed()
+                        .filter { it !in alreadyPromoted }
+                        .mapNotNull { bid ->
+                            val rows = db.messageDao().pendingByBatchAsc(sessionId, bid)
+                            if (rows.isEmpty()) null else bid to rows
+                        }
+                    val ok = candidateBatches.isNotEmpty() &&
+                        isBridgeChainConsistent(candidateBatches, targetDate, isAdjacentDay = (gapDays == 1L))
+                    if (ok) {
+                        val promotedIds = mutableListOf<Long>()
+                        for ((bid, _) in candidateBatches) {
+                            healedTotal += joinBatchLocked(sessionId, bid, targetDate)
+                            alreadyPromoted.add(bid)
+                            promotedIds.add(bid)
+                        }
+                        DiagnosticLog.log(
+                            "BRIDGE_PROMO",
+                            "sid=$sessionId ${bridge.ceilingDate}->$targetDate (gap=$gapDays) batches=$promotedIds healed=$healedTotal",
+                        )
+                    }
+                    bridge = null
+                } else if (sortedDivs.any { it.second != bridge.ceilingDate }) {
+                    bridge = null
+                }
+            }
+            val topDivDate = sortedDivs.first().second
+            val aboveBatches = linkedSetOf<Long>()
+            for (bPlan in plan.pendingBatches) {
+                if (bPlan.beforeDate == topDivDate || bPlan.beforeDate == null) {
+                    aboveBatches.add(bPlan.batchId)
+                }
+            }
+            if (bridge != null && bridge.ceilingDate == topDivDate) {
+                bridge.batches.addAll(aboveBatches)
+                bridge = bridge.copy(lastUpdateMs = saveNow)
+            } else {
+                bridge = UpwardScrollBridge(sessionId, topDivDate, aboveBatches, saveNow)
+            }
+        } else if (bridge != null) {
+            for (bPlan in plan.pendingBatches) {
+                if (bPlan.batchId !in alreadyPromoted) {
+                    bridge.batches.add(bPlan.batchId)
+                    db.messageDao().constrainPendingBatch(sessionId, bPlan.batchId, bridge.ceilingDate)
+                }
+            }
+            bridge = bridge.copy(lastUpdateMs = saveNow)
+        }
+        upwardBridge = bridge
+
         // Apply multi-frame OCR consensus upgrades to already-persisted rows
         for (upg in trackRes.upgrades) {
             val newHash = GlossaryEngine.sha1Hex("${upg.normalizedText}|${upg.replyToText}").take(16)
@@ -1222,6 +1307,33 @@ class TranslationCoordinator(
         if (sortedIds == currentIds) return false
         sortedIds.forEachIndexed { idx, id ->
             db.messageDao().updateRank(id, (idx + 1) * TimelineOrderer.RANK_STEP)
+        }
+        return true
+    }
+
+    private fun isBridgeChainConsistent(
+        orderedBatches: List<Pair<Long, List<MessageEntity>>>,
+        targetDate: String,
+        isAdjacentDay: Boolean,
+    ): Boolean {
+        val times = mutableListOf<Int>()
+        for ((_, rows) in orderedBatches) {
+            for (row in rows) {
+                val bound = row.pendingBeforeDate
+                if (bound != null && bound <= targetDate) return false
+                row.sentTimeMin?.let { times.add(it) }
+            }
+        }
+        // Adjacent calendar days (D-1 -> D) have zero days in between; an OCR clock typo cannot mean a missed day.
+        if (isAdjacentDay) return true
+        // For 2-3 day gaps, reject only a sustained midnight wrap (ignoring isolated 1-bubble OCR glitches).
+        for (i in 1 until times.size) {
+            val prev = times[i - 1]
+            val cur = times[i]
+            if (prev - cur > 360) {
+                val returnsLater = ((i + 1) until times.size).any { k -> times[k] >= prev - 15 }
+                if (!returnsLater) return false
+            }
         }
         return true
     }

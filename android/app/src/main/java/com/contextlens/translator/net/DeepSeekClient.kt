@@ -556,6 +556,8 @@ class DeepSeekClient(
             putJsonObject("response_format") { put("type", "json_object") }
             if (includeReasoningEffort) {
                 put("reasoning_effort", "none")
+            } else if (model.contains("qwen", ignoreCase = true)) {
+                put("enable_thinking", false)
             }
             put("temperature", 0.4)
         }
@@ -680,6 +682,8 @@ class DeepSeekClient(
             putJsonObject("response_format") { put("type", "json_object") }
             if (effort != null) {
                 put("reasoning_effort", effort)
+            } else if (route.model.contains("qwen", ignoreCase = true)) {
+                put("enable_thinking", false)
             }
             if (!thinkingActive) {
                 put("temperature", 0.2)
