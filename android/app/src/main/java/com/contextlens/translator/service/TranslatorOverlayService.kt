@@ -2239,7 +2239,7 @@ class TranslatorOverlayService : Service() {
                         validBubbles[i + 1] = next.copy(replyToText = cur.ocrText)
                     }
                 }
-                if (validBubbles.isEmpty()) continue
+                if (validBubbles.isEmpty() && batchOcr.dateDividers.isEmpty()) continue
                 if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(rawHeaderTitle).isEmpty()) continue
 
                 val res = withContext(Dispatchers.IO) {

@@ -42,7 +42,7 @@ data class VideoImportOutcome(
  */
 object VideoImportEngine {
 
-    private const val TARGET_WIDTH = 720
+    private const val MAX_WIDTH = 1080
 
     private data class ImportScanSignature(
         val headerTitle: String,
@@ -117,9 +117,9 @@ object VideoImportEngine {
                     continue
                 }
 
-                val targetW = TARGET_WIDTH
-                val targetH = max(16, (raw.height.toFloat() * targetW / max(1, raw.width)).roundToInt())
-                val frame = if (raw.width != targetW || raw.height != targetH) {
+                val frame = if (raw.width > MAX_WIDTH) {
+                    val targetW = MAX_WIDTH
+                    val targetH = max(16, (raw.height.toFloat() * targetW / max(1, raw.width)).roundToInt())
                     Bitmap.createScaledBitmap(raw, targetW, targetH, true)
                 } else {
                     raw
@@ -128,7 +128,7 @@ object VideoImportEngine {
 
                 try {
                     val det = BubbleDetector.detect(frame, preserveEmojis = false)
-                    if (det.bubbles.isEmpty()) continue
+                    if (det.bubbles.isEmpty() && det.dateDividerRects.isEmpty()) continue
 
                     val maxGap = (frame.width * 0.065f).roundToInt()
                     val maxDx = (frame.width * 0.055f).roundToInt()
@@ -185,7 +185,7 @@ object VideoImportEngine {
                             validBubbles[i + 1] = next.copy(replyToText = cur.ocrText)
                         }
                     }
-                    if (validBubbles.isEmpty()) continue
+                    if (validBubbles.isEmpty() && batchOcr.dateDividers.isEmpty()) continue
 
                     val res = withContext(Dispatchers.IO) {
                         val (sid, _) = coordinator.resolveArtistSession(rawHeaderTitle, glossaryId)

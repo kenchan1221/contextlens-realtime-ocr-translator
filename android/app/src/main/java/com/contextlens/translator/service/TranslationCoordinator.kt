@@ -247,7 +247,7 @@ class TranslationCoordinator(
         baselineVerifiedIds: Set<Long> = emptySet(),
         frameTimeMs: Long = System.currentTimeMillis(),
     ): BurstIngestOutcome {
-        if (bubbles.isEmpty()) {
+        if (bubbles.isEmpty() && dateDividers.isEmpty()) {
             return BurstIngestOutcome(-1L, "", 0, 0, 0, false)
         }
         val unclippedCount = bubbles.count { !it.clippedTop && !it.clippedBottom }
@@ -259,7 +259,7 @@ class TranslationCoordinator(
         } else {
             bubbles
         }
-        if (filteredBubbles.isEmpty()) {
+        if (filteredBubbles.isEmpty() && dateDividers.isEmpty()) {
             return BurstIngestOutcome(-1L, "", 0, 0, 0, false)
         }
 
@@ -996,7 +996,23 @@ class TranslationCoordinator(
             val tr = results[b.id]
             b.id !in pairedQuoteIds && tr != null && (allowBlankTranslation || tr.translation.isNotBlank())
         }
-        if (visible.isEmpty()) return@writeTimeline PersistStats(0, 0, 0, false)
+        if (visible.isEmpty()) {
+            if (dateDividers.isNotEmpty()) {
+                val bridgeHealed = applyUpwardScrollBridgeLocked(
+                    sessionId = sessionId,
+                    dateDividers = dateDividers,
+                    estimatedDy = null,
+                    trackedCount = 0,
+                    pendingBatches = emptyList(),
+                    movedBatchIds = emptySet(),
+                    alreadyPromoted = hashSetOf(),
+                    saveNow = saveNow,
+                )
+                if (bridgeHealed > 0) db.sessionDao().touch(sessionId, saveNow, glossaryId)
+                return@writeTimeline PersistStats(0, 0, bridgeHealed, false)
+            }
+            return@writeTimeline PersistStats(0, 0, 0, false)
+        }
 
         val verified = db.messageDao().allVerifiedAsc(sessionId).map { it.toTimelineNode() }
         val pendingAll = db.messageDao().allPendingAsc(sessionId)
@@ -1159,80 +1175,16 @@ class TranslationCoordinator(
         }
 
         val alreadyPromoted = plan.batchesToPromote.map { it.batchId }.toHashSet()
-        // Continuous upward-scroll sandwich bridge:
-        // If the user scrolled continuously UP past `ceilingDate` (e.g. 2026-12-22), photos/stickers
-        // may split the intervening messages into multiple pending batches before hitting the adjacent
-        // day divider `dLower` (e.g. 2026-12-21, where dLower + 1 day == ceilingDate). Since zero
-        // calendar days exist between adjacent dates, all non-wrapping batches collected strictly
-        // between them belong to `dLower` in reverse-scroll (oldest -> newest) order.
-        var bridge = upwardBridge?.takeIf {
-            it.sessionId == sessionId && saveNow - it.lastUpdateMs in 0..25_000L
-        }
-        if (trackRes.estimatedDy != null && trackRes.estimatedDy < -120) {
-            bridge = null
-        }
-        val sortedDivs = dateDividers.sortedBy { it.first }
-        if (sortedDivs.isNotEmpty()) {
-            if (bridge != null) {
-                val ceilingDt = runCatching { LocalDate.parse(bridge.ceilingDate) }.getOrNull()
-                val lowerMatch = sortedDivs.firstOrNull { (_, ds) ->
-                    val dLower = runCatching { LocalDate.parse(ds) }.getOrNull()
-                    if (dLower == null || ceilingDt == null || !dLower.isBefore(ceilingDt)) return@firstOrNull false
-                    val gapDays = java.time.temporal.ChronoUnit.DAYS.between(dLower, ceilingDt)
-                    gapDays in 1L..3L
-                }
-                if (lowerMatch != null) {
-                    val targetDate = lowerMatch.second
-                    val dLower = LocalDate.parse(targetDate)
-                    val gapDays = java.time.temporal.ChronoUnit.DAYS.between(dLower, ceilingDt!!)
-                    val candidateBatches = bridge.batches.reversed()
-                        .filter { it !in alreadyPromoted }
-                        .mapNotNull { bid ->
-                            val rows = db.messageDao().pendingByBatchAsc(sessionId, bid)
-                            if (rows.isEmpty()) null else bid to rows
-                        }
-                    val ok = candidateBatches.isNotEmpty() &&
-                        isBridgeChainConsistent(candidateBatches, targetDate, isAdjacentDay = (gapDays == 1L))
-                    if (ok) {
-                        val promotedIds = mutableListOf<Long>()
-                        for ((bid, _) in candidateBatches) {
-                            healedTotal += joinBatchLocked(sessionId, bid, targetDate)
-                            alreadyPromoted.add(bid)
-                            promotedIds.add(bid)
-                        }
-                        DiagnosticLog.log(
-                            "BRIDGE_PROMO",
-                            "sid=$sessionId ${bridge.ceilingDate}->$targetDate (gap=$gapDays) batches=$promotedIds healed=$healedTotal",
-                        )
-                    }
-                    bridge = null
-                } else if (sortedDivs.any { it.second != bridge.ceilingDate }) {
-                    bridge = null
-                }
-            }
-            val topDivDate = sortedDivs.first().second
-            val aboveBatches = linkedSetOf<Long>()
-            for (bPlan in plan.pendingBatches) {
-                if (bPlan.beforeDate == topDivDate || bPlan.beforeDate == null) {
-                    aboveBatches.add(bPlan.batchId)
-                }
-            }
-            if (bridge != null && bridge.ceilingDate == topDivDate) {
-                bridge.batches.addAll(aboveBatches)
-                bridge = bridge.copy(lastUpdateMs = saveNow)
-            } else {
-                bridge = UpwardScrollBridge(sessionId, topDivDate, aboveBatches, saveNow)
-            }
-        } else if (bridge != null) {
-            for (bPlan in plan.pendingBatches) {
-                if (bPlan.batchId !in alreadyPromoted) {
-                    bridge.batches.add(bPlan.batchId)
-                    db.messageDao().constrainPendingBatch(sessionId, bPlan.batchId, bridge.ceilingDate)
-                }
-            }
-            bridge = bridge.copy(lastUpdateMs = saveNow)
-        }
-        upwardBridge = bridge
+        healedTotal += applyUpwardScrollBridgeLocked(
+            sessionId = sessionId,
+            dateDividers = dateDividers,
+            estimatedDy = trackRes.estimatedDy,
+            trackedCount = trackRes.linkedRowIds.size,
+            pendingBatches = plan.pendingBatches,
+            movedBatchIds = plan.pendingMoves.values.toSet(),
+            alreadyPromoted = alreadyPromoted,
+            saveNow = saveNow,
+        )
 
         // Apply multi-frame OCR consensus upgrades to already-persisted rows
         for (upg in trackRes.upgrades) {
@@ -1309,6 +1261,126 @@ class TranslationCoordinator(
             db.messageDao().updateRank(id, (idx + 1) * TimelineOrderer.RANK_STEP)
         }
         return true
+    }
+
+    private suspend fun applyUpwardScrollBridgeLocked(
+        sessionId: Long,
+        dateDividers: List<Pair<Int, String>>,
+        estimatedDy: Int?,
+        trackedCount: Int,
+        pendingBatches: List<com.contextlens.translator.nlp.PendingBatchPlan>,
+        movedBatchIds: Set<Long>,
+        alreadyPromoted: MutableSet<Long>,
+        saveNow: Long,
+    ): Int {
+        var healed = 0
+        var bridge = upwardBridge?.takeIf {
+            it.sessionId == sessionId && saveNow - it.lastUpdateMs in 0..25_000L
+        }
+        // Only reset on a multi-bubble sustained downward scroll (> 360px), never a 1-bubble short-text false match.
+        if (estimatedDy != null && estimatedDy < -360 && trackedCount >= 2) {
+            bridge = null
+        }
+        val sortedDivs = dateDividers.sortedBy { it.first }
+        if (sortedDivs.isNotEmpty()) {
+            val topDivDate = sortedDivs.first().second
+            val aboveBatches = linkedSetOf<Long>()
+            for (bPlan in pendingBatches) {
+                if (bPlan.beforeDate == topDivDate || bPlan.beforeDate == null) {
+                    aboveBatches.add(bPlan.batchId)
+                }
+            }
+            if (bridge != null) {
+                val ceilingDt = runCatching { LocalDate.parse(bridge.ceilingDate) }.getOrNull()
+                val lowerMatch = sortedDivs.firstOrNull { (_, ds) ->
+                    val dLower = runCatching { LocalDate.parse(ds) }.getOrNull()
+                    if (dLower == null || ceilingDt == null || !dLower.isBefore(ceilingDt)) return@firstOrNull false
+                    val gapDays = java.time.temporal.ChronoUnit.DAYS.between(dLower, ceilingDt)
+                    gapDays in 1L..3L
+                }
+                if (lowerMatch != null) {
+                    val targetDate = lowerMatch.second
+                    val dLower = LocalDate.parse(targetDate)
+                    val gapDays = java.time.temporal.ChronoUnit.DAYS.between(dLower, ceilingDt!!)
+                    val candidateBatches = bridge.batches.reversed()
+                        .filter { it !in alreadyPromoted && it !in aboveBatches }
+                        .mapNotNull { bid ->
+                            val rows = db.messageDao().pendingByBatchAsc(sessionId, bid)
+                            if (rows.isEmpty()) null else bid to rows
+                        }
+                    val ok = candidateBatches.isNotEmpty() &&
+                        isBridgeChainConsistent(candidateBatches, targetDate, isAdjacentDay = (gapDays == 1L))
+                    if (ok) {
+                        val promotedIds = mutableListOf<Long>()
+                        for ((bid, _) in candidateBatches) {
+                            healed += joinBatchLocked(sessionId, bid, targetDate)
+                            alreadyPromoted.add(bid)
+                            promotedIds.add(bid)
+                        }
+                        DiagnosticLog.log(
+                            "BRIDGE_PROMO",
+                            "sid=$sessionId ${bridge.ceilingDate}->$targetDate (gap=$gapDays) batches=$promotedIds healed=$healed",
+                        )
+                    }
+                    bridge = null
+                } else if (sortedDivs.any { it.second != bridge.ceilingDate }) {
+                    bridge = null
+                }
+            }
+
+            // SQLite durable adjacent-day fallback:
+            // Even if the in-memory bridge was interrupted or a batch split via pendingMoves,
+            // any recently created pending batch in this room strictly bounded by `dLower + 1 day`
+            // has zero calendar days between `dLower` and `dLower + 1` and safely belongs to `dLower`.
+            val remainingPending = db.messageDao().allPendingAsc(sessionId)
+                .filter { it.pendingBatchId != null }
+                .groupBy { it.pendingBatchId!! }
+            if (remainingPending.isNotEmpty()) {
+                for ((_, ds) in sortedDivs) {
+                    val dLower = runCatching { LocalDate.parse(ds) }.getOrNull() ?: continue
+                    val nextDay = dLower.plusDays(1).toString()
+                    val dbMatches = remainingPending.entries
+                        .filter { (bid, rows) ->
+                            bid !in alreadyPromoted &&
+                                bid !in aboveBatches &&
+                                rows.isNotEmpty() &&
+                                rows.all { it.pendingBeforeDate == nextDay } &&
+                                rows.maxOf { it.createdAtMs }.let { saveNow - it in 0..60_000L }
+                        }
+                        .sortedByDescending { it.key }
+                    if (dbMatches.isNotEmpty()) {
+                        val promotedIds = mutableListOf<Long>()
+                        for ((bid, _) in dbMatches) {
+                            healed += joinBatchLocked(sessionId, bid, ds)
+                            alreadyPromoted.add(bid)
+                            promotedIds.add(bid)
+                        }
+                        DiagnosticLog.log(
+                            "BRIDGE_DB_PROMO",
+                            "sid=$sessionId $nextDay->$ds batches=$promotedIds healed=$healed",
+                        )
+                    }
+                }
+            }
+
+            if (bridge != null && bridge.ceilingDate == topDivDate) {
+                bridge.batches.addAll(aboveBatches)
+                bridge = bridge.copy(lastUpdateMs = saveNow)
+            } else {
+                bridge = UpwardScrollBridge(sessionId, topDivDate, aboveBatches, saveNow)
+            }
+        } else if (bridge != null) {
+            val allTouched = pendingBatches.map { it.batchId } + movedBatchIds
+            for (bid in allTouched) {
+                if (bid !in alreadyPromoted) {
+                    bridge.batches.add(bid)
+                    db.messageDao().constrainPendingBatch(sessionId, bid, bridge.ceilingDate)
+                }
+            }
+            bridge = bridge.copy(lastUpdateMs = saveNow)
+        }
+        upwardBridge = bridge
+        return healed
     }
 
     private fun isBridgeChainConsistent(

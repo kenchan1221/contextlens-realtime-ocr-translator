@@ -216,7 +216,7 @@ class VideoReplayTest {
                             validBubbles[i + 1] = next.copy(replyToText = cur.ocrText)
                         }
                     }
-                    if (validBubbles.isEmpty()) continue
+                    if (validBubbles.isEmpty() && batchOcr.dateDividers.isEmpty()) continue
                     if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(rawHeaderTitle).isEmpty()) continue
 
                     val packId = glossary.currentPack().id
@@ -288,14 +288,18 @@ class VideoReplayTest {
 
         for (rEl in rooms) {
             val room = rEl.jsonObject
+            val roomName = room["artist_name"]?.jsonPrimitive?.content ?: "?"
+            val roomByDate = linkedMapOf<String, Int>()
             val verified = room["verified_messages"]?.jsonArray ?: emptyList()
             verifiedCount += verified.size
+            var roomRev = 0
             var prevDate: String? = null
             var prevMin: Int? = null
             for (mEl in verified) {
                 val m = mEl.jsonObject
                 val d = m["sent_date"]?.jsonPrimitive?.content ?: "null"
                 byDate[d] = (byDate[d] ?: 0) + 1
+                roomByDate[d] = (roomByDate[d] ?: 0) + 1
                 val tStr = m["sent_time"]?.takeIf { it.jsonPrimitive.isString }?.jsonPrimitive?.content
                 val tMin = tStr?.let { s ->
                     val p = s.split(":")
@@ -305,6 +309,7 @@ class VideoReplayTest {
                     withTime++
                     if (prevDate == d && prevMin != null && tMin < prevMin) {
                         reversals++
+                        roomRev++
                     }
                     prevMin = tMin
                 } else {
@@ -317,11 +322,18 @@ class VideoReplayTest {
             }
             val batches = room["pending_batches"]?.jsonArray ?: emptyList()
             pendingBatchCount += batches.size
+            var roomPending = 0
             for (bEl in batches) {
                 val c = bEl.jsonObject["count"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
                 pendingCount += c
+                roomPending += c
                 if (c > maxPendingBatch) maxPendingBatch = c
             }
+            Log.i(
+                TAG,
+                "ROOM[$roomName]: verified=${verified.size}, pending=$roomPending (${batches.size} batches), " +
+                    "reversals=$roomRev, dates=${roomByDate.toSortedMap()}",
+            )
         }
 
         return ReplayMetrics(

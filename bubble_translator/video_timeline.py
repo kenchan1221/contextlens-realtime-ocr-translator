@@ -774,9 +774,12 @@ class ArtistTimelineRoom:
                     r.order_rank = idx_r * self.RANK_STEP
                 touched_pending_batches.append((best_batch_id, upper_bound))
 
-        # UpwardScrollBridge (adjacent-day sandwich promotion)
+        # UpwardScrollBridge (adjacent-day & 2-3 day gap sandwich promotion)
         bridge = self._bridge
-        if bridge is not None and (frame_time_ms - bridge.last_time_ms > 25_000 or (est_dy is not None and est_dy < -120)):
+        if bridge is not None and (
+            frame_time_ms - bridge.last_time_ms > 25_000
+            or (est_dy is not None and est_dy < -360 and len(links) >= 2)
+        ):
             bridge = None
 
         if sorted_divs:
