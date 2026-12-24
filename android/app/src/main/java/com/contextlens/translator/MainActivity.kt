@@ -2243,6 +2243,7 @@ private fun SettingsTab(
         SwitchRow("SQLite 本地雜湊快取（避免重複計費）", s.enableHashCache) { s = s.copy(enableHashCache = it) }
         SwitchRow("本機保留彩色 Emoji（不上傳圖片）", s.preserveEmojis) { s = s.copy(preserveEmojis = it) }
         SwitchRow("僅翻譯含韓文字元之氣泡", s.requireHangul) { s = s.copy(requireHangul = it) }
+        SwitchRow("譯文氣泡防誤觸（需大幅上下滑才收起譯文）", s.preventAccidentalDismiss) { s = s.copy(preventAccidentalDismiss = it) }
         SwitchRow("錄影包含翻譯與懸浮球（關閉＝僅錄原畫面）", s.recordIncludeOverlays) { s = s.copy(recordIncludeOverlays = it) }
 
         Text("滑動視窗上下文則數：${s.contextWindowSize}", fontSize = 13.sp)

@@ -326,6 +326,7 @@ data class RuntimeSettings(
     val preserveEmojis: Boolean = true,
     val requireHangul: Boolean = true,
     val recordIncludeOverlays: Boolean = false,
+    val preventAccidentalDismiss: Boolean = false,
     val contextWindowSize: Int = 14,
     val displayMode: OverlayDisplayMode = OverlayDisplayMode.OVERLAY,
     val activeGlossaryId: String = "korean_casual_v1",

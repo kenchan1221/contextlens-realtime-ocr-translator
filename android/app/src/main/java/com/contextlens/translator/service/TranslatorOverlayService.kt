@@ -166,6 +166,8 @@ class TranslatorOverlayService : Service() {
     private var isScreenRecording = false
     @Volatile
     private var recordIncludeOverlays = false
+    @Volatile
+    private var preventAccidentalDismiss = false
     private var recordStartedAtMs = 0L
     private var recordTickerJob: Job? = null
     private var emptyHeaderRetryCount = 0
@@ -672,6 +674,7 @@ class TranslatorOverlayService : Service() {
             onDoubleTapBubble = {},
             onSwipeDismiss = { swipedOlder -> onUserSwipedOnBubble(swipedOlder) },
             onBringTopControlsToFront = { bringControlsToFront() },
+            isPreventAccidentalDismiss = { preventAccidentalDismiss },
         )
 
         // 2. Sleek frosted floating orb (inspired by One UI 7 Air Command)
@@ -2188,6 +2191,7 @@ class TranslatorOverlayService : Service() {
     }
 
     private fun applySettings() {
+        preventAccidentalDismiss = app.settingsStore.load().preventAccidentalDismiss
         autoLoopJob?.cancel()
         autoPendingScan = false
         diffTracker.reset()
@@ -3295,6 +3299,7 @@ private class BubbleWindowPool(
     private val onDoubleTapBubble: () -> Unit,
     private val onSwipeDismiss: (Boolean) -> Unit,
     private val onBringTopControlsToFront: () -> Unit,
+    private val isPreventAccidentalDismiss: () -> Boolean,
 ) {
     private data class Slot(
         val view: BubblePillView,
@@ -3317,7 +3322,7 @@ private class BubbleWindowPool(
     }
 
     private fun createSlot(): Slot {
-        val view = BubblePillView(context, onDoubleTapBubble, onSwipeDismiss).apply {
+        val view = BubblePillView(context, onDoubleTapBubble, onSwipeDismiss, isPreventAccidentalDismiss).apply {
             visibility = View.GONE
         }
         val params = WindowManager.LayoutParams(
@@ -3520,6 +3525,7 @@ private class BubblePillView(
     context: Context,
     private val onDoubleTap: () -> Unit,
     private val onSwipeDismiss: (Boolean) -> Unit,
+    private val isPreventAccidentalDismiss: () -> Boolean,
 ) : View(context) {
 
     private var bubble: PlacedBubble? = null
@@ -3590,7 +3596,12 @@ private class BubblePillView(
                 MotionEvent.ACTION_MOVE -> {
                     val dx = abs(ev.rawX - downX)
                     val dy = abs(ev.rawY - downY)
-                    if (!dismissed && !holding && (dy > 2f || dx > 2f)) {
+                    val shouldDismiss = if (isPreventAccidentalDismiss()) {
+                        dy > swipeSlopPx && dy > dx * 1.2f
+                    } else {
+                        dy > 2f || dx > 2f
+                    }
+                    if (!dismissed && !holding && shouldDismiss) {
                         dismissed = true
                         onSwipeDismiss(ev.rawY > downY)
                     }

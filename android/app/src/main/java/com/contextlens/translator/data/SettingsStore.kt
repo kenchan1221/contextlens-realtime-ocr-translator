@@ -110,6 +110,7 @@ class SettingsStore(context: Context) {
             preserveEmojis = prefs.getBoolean("preserve_emojis", true),
             requireHangul = prefs.getBoolean("require_hangul", true),
             recordIncludeOverlays = prefs.getBoolean("record_include_overlays", false),
+            preventAccidentalDismiss = prefs.getBoolean("prevent_accidental_dismiss", false),
             contextWindowSize = prefs.getInt("context_window_size", 14),
             displayMode = runCatching {
                 OverlayDisplayMode.valueOf(prefs.getString("display_mode", OverlayDisplayMode.OVERLAY.name) ?: OverlayDisplayMode.OVERLAY.name)
@@ -162,6 +163,7 @@ class SettingsStore(context: Context) {
             .putBoolean("preserve_emojis", settings.preserveEmojis)
             .putBoolean("require_hangul", settings.requireHangul)
             .putBoolean("record_include_overlays", settings.recordIncludeOverlays)
+            .putBoolean("prevent_accidental_dismiss", settings.preventAccidentalDismiss)
             .putInt("context_window_size", settings.contextWindowSize.coerceIn(2, 30))
             .putString("display_mode", settings.displayMode.name)
             .putString("active_glossary_id", settings.activeGlossaryId)
