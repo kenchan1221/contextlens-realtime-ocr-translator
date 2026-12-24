@@ -168,6 +168,7 @@ class TranslatorOverlayService : Service() {
     private var recordIncludeOverlays = false
     private var recordStartedAtMs = 0L
     private var recordTickerJob: Job? = null
+    private var emptyHeaderRetryCount = 0
     private var recordPumpJob: Job? = null
     private val captureLock = Any()
     private var lastSharedFrame: Bitmap? = null
@@ -204,6 +205,8 @@ class TranslatorOverlayService : Service() {
     private var lastInputBarRect: BoxRect? = null
     private var lastKeyboardTopY = -1
     private var isPaused = false
+    private var isAccessibilityMode = false
+    private var a11yProbedOnce = false
     private var isCapturedContentVisible = true
     private var isKeyboardOpen = false
     private var isBurstCapturing = false
@@ -319,12 +322,123 @@ class TranslatorOverlayService : Service() {
                 refreshNotification()
                 return START_STICKY
             }
+            ACTION_ACCESSIBILITY_WAKE -> {
+                if (isAccessibilityMode) {
+                    handleCapturedContentVisibilityChanged(true)
+                }
+                return START_STICKY
+            }
+            ACTION_ACCESSIBILITY_SLEEP -> {
+                if (isAccessibilityMode) {
+                    handleCapturedContentVisibilityChanged(false)
+                }
+                return START_STICKY
+            }
+            ACTION_UPGRADE_PROJECTION -> {
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
+                }
+                if (resultCode != Activity.RESULT_OK || resultData == null) {
+                    return START_STICKY
+                }
+                val afterAction = intent.getStringExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_AFTER_ACTION)
+                val incOverlays = intent.getBooleanExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_INCLUDE_OVERLAYS, false)
+
+                isAccessibilityMode = false
+                unregisterAccessibilityHooks()
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIF_ID,
+                    buildNotification(),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    } else {
+                        0
+                    },
+                )
+                startProjection(resultCode, resultData)
+                if (bubbleView == null) attachOverlayViews()
+                updatePillAppearance()
+                applySettings()
+                _state.update { it.copy(isRunning = true, isAccessibilityMode = false) }
+                when (afterAction) {
+                    com.contextlens.translator.ProjectionGrantActivity.ACTION_RECORD -> {
+                        mainHandler.postDelayed({ startScreenRecording(includeOverlays = incOverlays) }, 120L)
+                    }
+                    com.contextlens.translator.ProjectionGrantActivity.ACTION_BURST -> {
+                        mainHandler.postDelayed({ startBurstCapture() }, 120L)
+                    }
+                }
+                return START_STICKY
+            }
+            ACTION_START_ACCESSIBILITY -> {
+                if (!Settings.canDrawOverlays(this) || ContextLensAccessibilityService.instance == null) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                isAccessibilityMode = true
+                a11yProbedOnce = false
+                isCapturedContentVisible = true
+                isPaused = false
+                isKeyboardOpen = false
+                isBurstCapturing = false
+                isScreenRecording = false
+                burstCapturedCount = 0
+                burstSyncedAlerted = false
+                bgTranslateDone = 0
+                bgTranslateTotal = 0
+                bgTranslateArtist = ""
+                keyboardClosedStreak = 0
+                overlayHiddenByUser = false
+                lastInputBarRect = null
+                lastKeyboardTopY = -1
+                osImeTopScreenY = -1
+                cumulativeScrollDy = 0
+                app.coordinator.resetScrollAnchor()
+                recycleInputBarCrop()
+                teardownProjection()
+                updateDisplayMetrics()
+
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIF_ID,
+                    buildNotification(),
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                    } else {
+                        0
+                    },
+                )
+                registerAccessibilityHooks()
+                attachOverlayViews()
+                updatePillAppearance()
+                applySettings()
+                val s = app.settingsStore.load()
+                _state.update {
+                    it.copy(
+                        isRunning = true,
+                        isAccessibilityMode = true,
+                        isPaused = false,
+                        isKeyboardOpen = false,
+                        isScreenRecording = false,
+                        statusText = "無障礙自動翻譯中",
+                        displayMode = s.displayMode,
+                    )
+                }
+                return START_STICKY
+            }
             ACTION_START -> {
                 if (!Settings.canDrawOverlays(this)) {
                     _state.update { it.copy(isRunning = false, statusText = "缺少懸浮視窗權限") }
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                isAccessibilityMode = false
+                unregisterAccessibilityHooks()
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -374,6 +488,7 @@ class TranslatorOverlayService : Service() {
                 _state.update {
                     it.copy(
                         isRunning = true,
+                        isAccessibilityMode = false,
                         isPaused = false,
                         isKeyboardOpen = false,
                         isScreenRecording = false,
@@ -385,6 +500,55 @@ class TranslatorOverlayService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun registerAccessibilityHooks() {
+        ContextLensAccessibilityService.onTargetAppScrolled = { dy ->
+            mainHandler.post {
+                if (!isAccessibilityMode || !isCapturedContentVisible || isPaused || overlayHiddenByUser) return@post
+                if ((pillPool?.activeCount ?: 0) > 0) {
+                    pillPool?.clearAll()
+                    lastPlaced = emptyList()
+                    lastDetectedSig = null
+                }
+                if (dy != 0) {
+                    cumulativeScrollDy = (cumulativeScrollDy - dy).coerceIn(-1200, 1200)
+                }
+                lastAutoChangeMs = System.currentTimeMillis()
+                autoPendingScan = true
+            }
+        }
+        ContextLensAccessibilityService.onTargetAppWindowSwitched = {
+            mainHandler.post {
+                if (!isAccessibilityMode || !isCapturedContentVisible || isPaused || overlayHiddenByUser || isKeyboardOpen) return@post
+                // Switching between chat list <-> chatroom inside the same app
+                pillPool?.clearAll()
+                lastPlaced = emptyList()
+                lastDetectedSig = null
+                lastAutoChangeMs = System.currentTimeMillis()
+                autoPendingScan = true
+            }
+        }
+        ContextLensAccessibilityService.onTargetAppContentChanged = {
+            mainHandler.post {
+                if (!isAccessibilityMode || !isCapturedContentVisible || isPaused || overlayHiddenByUser || isKeyboardOpen) return@post
+                // CRITICAL: NEVER re-scan on generic content changes (e.g. blinking input cursor)
+                // once pills are already rendered on screen — that causes an infinite hide/show flicker loop!
+                // Only use content changes to catch chatroom messages finishing initial load while 0 pills are shown.
+                if ((pillPool?.activeCount ?: 0) > 0 || isScanning) return@post
+                val now = System.currentTimeMillis()
+                if ((now - lastAutoChangeMs) >= 350L) {
+                    lastAutoChangeMs = now
+                    autoPendingScan = true
+                }
+            }
+        }
+    }
+
+    private fun unregisterAccessibilityHooks() {
+        ContextLensAccessibilityService.onTargetAppScrolled = null
+        ContextLensAccessibilityService.onTargetAppContentChanged = null
+        ContextLensAccessibilityService.onTargetAppWindowSwitched = null
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
@@ -797,7 +961,16 @@ class TranslatorOverlayService : Service() {
      */
     private fun startScreenRecording(includeOverlays: Boolean = false) {
         if (mediaProjection == null || imageReader == null) {
-            Toast.makeText(this, "尚未取得螢幕擷取權限", Toast.LENGTH_SHORT).show()
+            if (isAccessibilityMode) {
+                val i = Intent(this, com.contextlens.translator.ProjectionGrantActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_AFTER_ACTION, com.contextlens.translator.ProjectionGrantActivity.ACTION_RECORD)
+                    putExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_INCLUDE_OVERLAYS, includeOverlays)
+                }
+                runCatching { startActivity(i) }
+            } else {
+                Toast.makeText(this, "尚未取得螢幕擷取權限", Toast.LENGTH_SHORT).show()
+            }
             return
         }
         if (isScreenRecording) return
@@ -2021,7 +2194,7 @@ class TranslatorOverlayService : Service() {
         if (isPaused || isBurstCapturing) return
         autoLoopJob = serviceScope.launch {
             if (lastPlaced.isEmpty() && !overlayHiddenByUser && !isKeyboardOpen && !replyCardVisible && !isBurstCapturing) {
-                delay(300L)
+                delay(if (isAccessibilityMode) 60L else 300L)
                 if (!isScanning && !overlayHiddenByUser && !isPaused && !isKeyboardOpen && !replyCardVisible && !isBurstCapturing) {
                     triggerScan(isAuto = true)
                 }
@@ -2064,6 +2237,14 @@ class TranslatorOverlayService : Service() {
 
     private fun startBurstCapture() {
         if (isBurstCapturing || isPaused) return
+        if (isAccessibilityMode && mediaProjection == null) {
+            val i = Intent(this, com.contextlens.translator.ProjectionGrantActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_AFTER_ACTION, com.contextlens.translator.ProjectionGrantActivity.ACTION_BURST)
+            }
+            runCatching { startActivity(i) }
+            return
+        }
         scanJob?.cancel()
         autoLoopJob?.cancel()
         replyJob?.cancel()
@@ -2153,6 +2334,39 @@ class TranslatorOverlayService : Service() {
             for (c in 0 until cols) {
                 val px = (x0 + (x1 - x0) * c / cols).coerceIn(0, w - 1)
                 val p = frame.getPixel(px, py)
+                out[idx++] = (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
+            }
+        }
+        return out
+    }
+
+    /**
+     * Samples the left avatar strip (x=1%..12%) and right edge (x=88%..98%) which are NEVER covered
+     * by translation pills, allowing live scroll-drift detection even while partial pills are visible.
+     */
+    private fun sampleScrollAnchorGrid(frame: Bitmap): IntArray {
+        val cols = 8
+        val rows = 24
+        val out = IntArray(cols * rows)
+        val w = frame.width
+        val h = frame.height
+        val y0 = (h * 0.14f).roundToInt().coerceIn(0, max(0, h - 1))
+        val y1 = (h * 0.86f).roundToInt().coerceIn(y0 + 1, h)
+        val xs = intArrayOf(
+            (w * 0.02f).roundToInt().coerceIn(0, w - 1),
+            (w * 0.05f).roundToInt().coerceIn(0, w - 1),
+            (w * 0.08f).roundToInt().coerceIn(0, w - 1),
+            (w * 0.11f).roundToInt().coerceIn(0, w - 1),
+            (w * 0.89f).roundToInt().coerceIn(0, w - 1),
+            (w * 0.92f).roundToInt().coerceIn(0, w - 1),
+            (w * 0.95f).roundToInt().coerceIn(0, w - 1),
+            (w * 0.98f).roundToInt().coerceIn(0, w - 1),
+        )
+        var idx = 0
+        for (r in 0 until rows) {
+            val py = (y0 + (y1 - y0) * r / rows).coerceIn(0, h - 1)
+            for (c in 0 until cols) {
+                val p = frame.getPixel(xs[c], py)
                 out[idx++] = (((p shr 16) and 0xFF) * 77 + ((p shr 8) and 0xFF) * 150 + (p and 0xFF) * 29) shr 8
             }
         }
@@ -2383,8 +2597,38 @@ class TranslatorOverlayService : Service() {
     private suspend fun runAutoWatchLoop() {
         var lastKbCheckMs = 0L
         while (serviceScope.isActive) {
+            if (isAccessibilityMode) {
+                // Event-driven Accessibility mode: zero 16ms polling; scroll/content events from
+                // ContextLensAccessibilityService dismiss pills instantaneously and schedule a 200ms settled scan.
+                delay(50L)
+                if (!isCapturedContentVisible || isPaused || isScanning || notesVisible || replyCardVisible || quickMenuVisible || isTranslatingReply) continue
+                val imeTop = osHintKbTopCaptureY()
+                if (imeTop != null && imeTop > 0 && !isKeyboardOpen) {
+                    val kbBox = BoxRect.fromLtrb(0, (imeTop - captureH * 0.08f).toInt().coerceAtLeast(0), captureW, imeTop)
+                    handleKeyboardDetected(com.contextlens.translator.vision.KeyboardState(isOpen = true, keyboardTopY = imeTop, inputBarRect = kbBox))
+                    continue
+                } else if ((imeTop == null || imeTop <= 0) && isKeyboardOpen) {
+                    keyboardClosedStreak++
+                    if (keyboardClosedStreak >= 2) handleKeyboardClosed()
+                    continue
+                }
+                if (overlayHiddenByUser) continue
+                val now = System.currentTimeMillis()
+                if (autoPendingScan && !isScanning && !isKeyboardOpen && (now - lastAutoChangeMs) >= 200L) {
+                    autoPendingScan = false
+                    val dir = when {
+                        cumulativeScrollDy >= 24 -> ScrollDirection.OLDER
+                        cumulativeScrollDy <= -24 -> ScrollDirection.NEWER
+                        else -> ScrollDirection.NONE
+                    }
+                    cumulativeScrollDy = 0
+                    triggerScan(isAuto = true, scrollDir = dir)
+                }
+                continue
+            }
+
             val hasPillsNow = (pillPool?.activeCount ?: 0) > 0
-            // Instant dismiss on any movement (16ms watch), then re-attach 100ms after scroll stops
+            // Instant dismiss on any movement (16ms watch), then re-attach 200ms after scroll stops
             val loopDelay = when {
                 hasPillsNow && !overlayHiddenByUser -> 16L
                 autoPendingScan -> 25L
@@ -2449,7 +2693,7 @@ class TranslatorOverlayService : Service() {
                 lastAutoChangeMs = now
                 autoPendingScan = true
             }
-            if (autoPendingScan && !isScanning && !isKeyboardOpen && (now - lastAutoChangeMs) >= 100L) {
+            if (autoPendingScan && !isScanning && !isKeyboardOpen && (now - lastAutoChangeMs) >= 200L) {
                 autoPendingScan = false
                 val dir = when {
                     cumulativeScrollDy >= 24 -> ScrollDirection.OLDER
@@ -2484,10 +2728,22 @@ class TranslatorOverlayService : Service() {
                 }
 
                 var frame: Bitmap? = null
-                for (attempt in 0 until 5) {
-                    frame = acquireLatestBitmap()
-                    if (frame != null) break
-                    delay(28L)
+                if (isAccessibilityMode) {
+                    val a11y = ContextLensAccessibilityService.instance
+                    if (a11y != null) {
+                        if (!a11yProbedOnce) {
+                            a11yProbedOnce = true
+                            val summary = a11y.probeTextTreeSummary()
+                            com.contextlens.translator.data.DiagnosticLog.log("A11Y_TREE", summary)
+                        }
+                        frame = a11y.captureScreenshotBitmap(captureW, captureH)
+                    }
+                } else {
+                    for (attempt in 0 until 5) {
+                        frame = acquireLatestBitmap()
+                        if (frame != null) break
+                        delay(28L)
+                    }
                 }
 
                 if (wasNotes) notesView?.visibility = View.VISIBLE
@@ -2496,6 +2752,29 @@ class TranslatorOverlayService : Service() {
                     if (hadActivePills) pillPool?.setTemporarilyHidden(false)
                     if (!isAuto) _state.update { it.copy(statusText = "尚無新畫面，請稍後再試") }
                     return@launch
+                }
+
+                // Snapshot lightweight luma grids of the captured frame (<1ms) so we can verify
+                // before rendering that the user has NOT scrolled while OCR / LLM API was in flight.
+                val capturedChatGrid = sampleChatLumaGrid(frame)
+                val capturedAnchorGrid = sampleScrollAnchorGrid(frame)
+                fun isScreenStillAligned(): Boolean {
+                    if (isAccessibilityMode) {
+                        // In Accessibility mode, TYPE_VIEW_SCROLLED immediately sets autoPendingScan = true
+                        return !autoPendingScan && isCapturedContentVisible
+                    }
+                    val live = acquireLatestBitmap() ?: return true
+                    return try {
+                        val anchorDiff = meanGridDiff(capturedAnchorGrid, sampleScrollAnchorGrid(live))
+                        if (anchorDiff >= 4.5f) return false
+                        if ((pillPool?.activeCount ?: 0) == 0) {
+                            val chatDiff = meanGridDiff(capturedChatGrid, sampleChatLumaGrid(live))
+                            if (chatDiff >= 3.5f) return false
+                        }
+                        true
+                    } finally {
+                        if (!live.isRecycled) live.recycle()
+                    }
                 }
 
                 val kb = withContext(Dispatchers.Default) {
@@ -2550,11 +2829,24 @@ class TranslatorOverlayService : Service() {
 
                 // The same bubble layout can have a newly readable date divider or side clock.
                 val detSig = ScanSignature(rawHeaderTitle, det.bubbles.map { it.visualHash to it.bodyRect }, batchOcr)
-                if (isAuto && hadActivePills && detSig == lastDetectedSig && settingsFp == lastSettingsFp && lastPlaced.isNotEmpty()) {
+                if (isAuto && hadActivePills && detSig == lastDetectedSig && settingsFp == lastSettingsFp && lastPlaced.isNotEmpty() && isScreenStillAligned()) {
                     pillPool?.setTemporarilyHidden(false)
                     return@launch
                 }
                 if (hadActivePills) pillPool?.clearAll()
+
+                // Guard against transient room-entry banners (e.g. "HAPPY ANNIVERSARY D+10") that briefly
+                // obscure the top chatroom title and would otherwise create a stray "未分類" room.
+                if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(rawHeaderTitle).isEmpty()) {
+                    if (isAuto && emptyHeaderRetryCount < 2) {
+                        emptyHeaderRetryCount++
+                        lastAutoChangeMs = System.currentTimeMillis()
+                        autoPendingScan = true
+                        return@launch
+                    }
+                } else {
+                    emptyHeaderRetryCount = 0
+                }
 
                 val validBubbles = mutableListOf<DetectedBubble>()
                 val obstacles = det.obstacles.toMutableList()
@@ -2614,10 +2906,12 @@ class TranslatorOverlayService : Service() {
                     return@launch
                 }
 
+                var screenMovedDuringScan = false
                 suspend fun renderMap(
                     byId: Map<String, com.contextlens.translator.data.TranslationResult>,
                     keys: Map<String, String>,
                 ): List<PlacedBubble> {
+                    if (screenMovedDuringScan) return emptyList()
                     val placed = LayoutSolver.solve(
                         inputs = validBubbles.map { b ->
                             LayoutSolver.LayoutInput(
@@ -2633,10 +2927,22 @@ class TranslatorOverlayService : Service() {
                     )
                     withContext(Dispatchers.Main.immediate) {
                         if (isPaused || isKeyboardOpen || replyCardVisible) return@withContext
+                        // Verify live screen hasn't scrolled while OCR/LLM was in flight so pills
+                        // NEVER flash at stale coordinates or misalign with moved bubbles.
+                        if (!isScreenStillAligned()) {
+                            screenMovedDuringScan = true
+                            pillPool?.clearAll()
+                            lastPlaced = emptyList()
+                            lastDetectedSig = null
+                            diffTracker.reset()
+                            lastAutoChangeMs = System.currentTimeMillis()
+                            autoPendingScan = true
+                            return@withContext
+                        }
                         lastPlaced = placed
                         pillPool?.render(placed, det.chatRoi, screenW, screenH, captureW, captureH)
                     }
-                    return placed
+                    return if (screenMovedDuringScan) emptyList() else placed
                 }
 
                 // Stream cached hits (0ms) and each completed DeepSeek bubble immediately on arrival
@@ -2653,10 +2959,16 @@ class TranslatorOverlayService : Service() {
                 }
 
                 val finalPlaced = renderMap(outcome.byBubbleId, outcome.cacheKeyByBubbleId)
+                if (screenMovedDuringScan) {
+                    // User scrolled during translation; translations are already saved in cache/DB,
+                    // and autoPendingScan will immediately re-align on the settled screen.
+                    return@launch
+                }
                 lastPlaced = finalPlaced
                 lastScreenContext = validBubbles.map { ContextTurn(it.ocrText, it.replyToText) }
                 lastDetectedSig = detSig
                 lastSettingsFp = settingsFp
+                diffTracker.reset()
 
                 val routeLabel = outcome.route?.let {
                     val eff = it.reasoningEffort?.takeIf { e -> e != "none" }?.let { e -> " ($e)" }.orEmpty()
@@ -2848,6 +3160,8 @@ class TranslatorOverlayService : Service() {
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).roundToInt()
 
     override fun onDestroy() {
+        unregisterAccessibilityHooks()
+        isAccessibilityMode = false
         stopScreenRecording(announce = false)
         autoLoopJob?.cancel()
         abortBurstPipeline()
@@ -2879,6 +3193,7 @@ class TranslatorOverlayService : Service() {
         _state.update {
             it.copy(
                 isRunning = false,
+                isAccessibilityMode = false,
                 isPaused = false,
                 isKeyboardOpen = false,
                 isBurstCapturing = false,
@@ -2896,6 +3211,10 @@ class TranslatorOverlayService : Service() {
 
     companion object {
         const val ACTION_START = "com.contextlens.translator.START"
+        const val ACTION_START_ACCESSIBILITY = "com.contextlens.translator.START_ACCESSIBILITY"
+        const val ACTION_UPGRADE_PROJECTION = "com.contextlens.translator.UPGRADE_PROJECTION"
+        const val ACTION_ACCESSIBILITY_WAKE = "com.contextlens.translator.A11Y_WAKE"
+        const val ACTION_ACCESSIBILITY_SLEEP = "com.contextlens.translator.A11Y_SLEEP"
         const val ACTION_STOP = "com.contextlens.translator.STOP"
         const val ACTION_TOGGLE_PAUSE = "com.contextlens.translator.TOGGLE_PAUSE"
         const val ACTION_TOGGLE_BURST = "com.contextlens.translator.TOGGLE_BURST"
@@ -2903,6 +3222,7 @@ class TranslatorOverlayService : Service() {
         const val ACTION_RELOAD_SETTINGS = "com.contextlens.translator.RELOAD"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
+        const val EXTRA_BOUND_PACKAGE = "bound_package"
         private const val LEGACY_CHANNEL_ID = "contextlens_projection"
         private const val CHANNEL_ID = "contextlens_controls_v2"
         private const val NOTIF_ID = 4201
@@ -3048,8 +3368,8 @@ private class BubbleWindowPool(
         val sy = screenH.toFloat() / max(1, capH)
         val roiTopPx = (chatRoi.top * sy).roundToInt().coerceIn(0, screenH)
         val roiBotPx = (chatRoi.bottom * sy).roundToInt().coerceIn(roiTopPx + 1, screenH)
-        val bleedX = 4
-        val bleedY = 4
+        val bleedX = 1
+        val bleedY = 1
 
         var firstSlot: Slot? = null
         for (i in slots.indices) {

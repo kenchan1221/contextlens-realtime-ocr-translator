@@ -765,18 +765,27 @@ object BubbleDetector {
         val rX1 = (sw * 0.97f).toInt()
         val flankW = max(1, (lX1 - lX0) + (rX1 - rX0))
 
-        // Per-row horizontal high-contrast edge density (text strokes create dense crisp dx edges)
+        // Per-row horizontal high-contrast edge density (split into left/right center halves so
+        // left-aligned 'ARTIST <name>' tags on textured wallpapers are rejected before OCR).
         val centerEdge = FloatArray(chatH)
+        val leftCenterEdge = FloatArray(chatH)
+        val rightCenterEdge = FloatArray(chatH)
         val flankEdge = FloatArray(chatH)
+        val midX = sw / 2
+        val leftCW = max(1, midX - cX0)
+        val rightCW = max(1, cX1 - midX)
         for (ry in 0 until chatH) {
             if (occupied[ry]) continue
             val off = (roiSmall.top + ry) * sw
-            var cHits = 0
+            var lHits = 0
+            var rHits = 0
             var prevL = 0
             for (x in cX0 until cX1) {
                 val c = pixels[off + x]
                 val l = (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
-                if (x > cX0 && abs(l - prevL) >= 16) cHits++
+                if (x > cX0 && abs(l - prevL) >= 16) {
+                    if (x < midX) lHits++ else rHits++
+                }
                 prevL = l
             }
             var fHits = 0
@@ -792,42 +801,79 @@ object BubbleDetector {
                 if (x > rX0 && abs(l - prevL) >= 24) fHits++
                 prevL = l
             }
-            centerEdge[ry] = cHits.toFloat() / cW
+            leftCenterEdge[ry] = lHits.toFloat() / leftCW
+            rightCenterEdge[ry] = rHits.toFloat() / rightCW
+            centerEdge[ry] = (lHits + rHits).toFloat() / cW
             flankEdge[ry] = fHits.toFloat() / flankW
+        }
+
+        // Subtract local wallpaper edge baseline (6..15px above/below each row) so textured photo
+        // wallpapers (e.g. portraits/umbrellas with 0.04..0.10 edge density) never merge into a
+        // >maxH run that swallows the crisp 8..16px date divider text peak.
+        val excessEdge = FloatArray(chatH)
+        val excessLeft = FloatArray(chatH)
+        val excessRight = FloatArray(chatH)
+        for (ry in 0 until chatH) {
+            if (occupied[ry]) continue
+            var bgC = 0f
+            var bgL = 0f
+            var bgR = 0f
+            var bgCnt = 0
+            for (by in max(0, ry - 15) until max(0, ry - 6)) {
+                if (!occupied[by]) {
+                    bgC += centerEdge[by]
+                    bgL += leftCenterEdge[by]
+                    bgR += rightCenterEdge[by]
+                    bgCnt++
+                }
+            }
+            for (by in min(chatH, ry + 7) until min(chatH, ry + 16)) {
+                if (!occupied[by]) {
+                    bgC += centerEdge[by]
+                    bgL += leftCenterEdge[by]
+                    bgR += rightCenterEdge[by]
+                    bgCnt++
+                }
+            }
+            val baseC = if (bgCnt > 0) bgC / bgCnt else 0f
+            val baseL = if (bgCnt > 0) bgL / bgCnt else 0f
+            val baseR = if (bgCnt > 0) bgR / bgCnt else 0f
+            excessEdge[ry] = (centerEdge[ry] - baseC).coerceAtLeast(0f)
+            excessLeft[ry] = (leftCenterEdge[ry] - baseL).coerceAtLeast(0f)
+            excessRight[ry] = (rightCenterEdge[ry] - baseR).coerceAtLeast(0f)
         }
 
         val minH = max(5, (sw * 0.016f).toInt())
         val maxH = (sw * 0.088f).toInt()
         var ry = 2
         while (ry < chatH - minH) {
-            if (!occupied[ry] && centerEdge[ry] >= 0.045f) {
+            if (!occupied[ry] && excessEdge[ry] >= 0.042f) {
                 val start = ry
+                var peakExcess = 0f
                 var peakCenter = 0f
+                var peakLeftEx = 0f
+                var peakRightEx = 0f
                 var flankSum = 0f
-                while (ry < chatH && !occupied[ry] && centerEdge[ry] >= 0.025f && (ry - start) <= maxH) {
+                while (ry < chatH && !occupied[ry] && excessEdge[ry] >= 0.022f && (ry - start) <= maxH) {
+                    if (excessEdge[ry] > peakExcess) peakExcess = excessEdge[ry]
                     if (centerEdge[ry] > peakCenter) peakCenter = centerEdge[ry]
+                    if (excessLeft[ry] > peakLeftEx) peakLeftEx = excessLeft[ry]
+                    if (excessRight[ry] > peakRightEx) peakRightEx = excessRight[ry]
                     flankSum += flankEdge[ry]
                     ry++
                 }
                 val bh = ry - start
                 val avgFlank = flankSum / max(1, bh)
-                var bgSum = 0f
-                var bgCnt = 0
-                for (by in max(0, start - 6) until max(0, start - 1)) {
-                    if (!occupied[by]) { bgSum += centerEdge[by]; bgCnt++ }
-                }
-                for (by in min(chatH, ry + 2) until min(chatH, ry + 7)) {
-                    if (!occupied[by]) { bgSum += centerEdge[by]; bgCnt++ }
-                }
-                val localBg = if (bgCnt > 0) bgSum / bgCnt else 0f
                 val cleanFlankPass = avgFlank <= 0.045f
-                val texturedWallpaperPass = bgCnt >= 3 && peakCenter >= localBg + 0.032f
-                if (bh in minH..maxH && peakCenter >= 0.055f && (cleanFlankPass || texturedWallpaperPass)) {
+                val texturedWallpaperPass = peakExcess >= 0.055f
+                if (bh in minH..maxH && peakCenter >= 0.055f && peakExcess >= 0.042f &&
+                    peakLeftEx >= 0.022f && peakRightEx >= 0.022f &&
+                    (cleanFlankPass || texturedWallpaperPass)
+                ) {
                     // Verify the text is roughly centered (not a left-aligned 'ARTIST name' header)
                     val midOff = (roiSmall.top + start + bh / 2) * sw
                     var leftHalfHits = 0
                     var rightHalfHits = 0
-                    val midX = sw / 2
                     var pL = 0
                     for (x in cX0 until cX1) {
                         val c = pixels[midOff + x]

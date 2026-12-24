@@ -19,7 +19,9 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -45,16 +48,22 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Book
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.core.graphics.drawable.toBitmap
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -160,6 +169,7 @@ private fun ContextLensRoot(app: ContextLensApp) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val overlayState by TranslatorOverlayService.state.collectAsState()
+    val a11yConnected by com.contextlens.translator.service.ContextLensAccessibilityService.isConnected.collectAsState()
 
     var tab by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(app.settingsStore.load()) }
@@ -341,6 +351,7 @@ private fun ContextLensRoot(app: ContextLensApp) {
             when (tab) {
                 0 -> HomeTab(
                     isRunning = overlayState.isRunning,
+                    isAccessibilityMode = overlayState.isAccessibilityMode,
                     isPaused = overlayState.isPaused,
                     isKeyboardOpen = overlayState.isKeyboardOpen,
                     isBurstCapturing = overlayState.isBurstCapturing,
@@ -357,7 +368,24 @@ private fun ContextLensRoot(app: ContextLensApp) {
                     charsSaved = overlayState.totalCharsSaved,
                     canOverlay = canOverlay,
                     canNotify = canNotify,
-                    hasApiKey = settings.apiKey.isNotBlank(),
+                    hasApiKey = settings.hasAnyApiKey,
+                    a11yConnected = a11yConnected,
+                    autoWakeEnabled = settings.autoWakeEnabled,
+                    boundAppPackages = settings.boundAppPackages,
+                    onToggleAutoWake = { enabled ->
+                        val updated = settings.copy(autoWakeEnabled = enabled)
+                        settings = updated
+                        app.settingsStore.save(updated)
+                    },
+                    onUpdateBoundApps = { pkgs ->
+                        val updated = settings.copy(boundAppPackages = pkgs)
+                        settings = updated
+                        app.settingsStore.save(updated)
+                        Toast.makeText(ctx, "已更新綁定 App（${pkgs.size} 個）", Toast.LENGTH_SHORT).show()
+                    },
+                    onOpenAccessibilitySettings = {
+                        runCatching { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                    },
                     onStart = { onStartClicked() },
                     onStop = {
                         ctx.startService(
@@ -418,15 +446,67 @@ private fun ContextLensRoot(app: ContextLensApp) {
                             Toast.makeText(ctx, "已清除 SQLite 翻譯快取", Toast.LENGTH_SHORT).show()
                         }
                     },
+                    onClearLog = {
+                        DiagnosticLog.clear()
+                        Toast.makeText(ctx, "已清除全部診斷 Log", Toast.LENGTH_SHORT).show()
+                    },
+                    onClearExportedJson = {
+                        scope.launch {
+                            val res = clearExportedJsonInDownloads(ctx)
+                            res.onSuccess { n ->
+                                Toast.makeText(
+                                    ctx,
+                                    if (n > 0) "已清除 Download/ContextLens 內 $n 個匯出檔" else "Download/ContextLens 目前沒有可清除的匯出檔",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }.onFailure {
+                                Toast.makeText(ctx, "清除失敗：${it.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    },
                 )
             }
         }
     }
 }
 
+private data class InstalledAppItem(
+    val packageName: String,
+    val label: String,
+    val isChatPriority: Boolean,
+    val icon: ImageBitmap?,
+)
+
+private fun loadLaunchableApps(ctx: Context): List<InstalledAppItem> {
+    val pm = ctx.packageManager
+    val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val resolved = runCatching { pm.queryIntentActivities(intent, 0) }.getOrDefault(emptyList())
+    val chatPkgHints = listOf(
+        "dearu.bubble", "lysn", "bubble", "whatsapp", "jp.naver.line",
+        "kakao.talk", "weverse", "fromm", "berriz", "instagram.android",
+        "telegram", "discord", "twitter", "x.android", "messenger",
+    )
+    val seen = hashSetOf<String>()
+    val list = mutableListOf<InstalledAppItem>()
+    for (ri in resolved) {
+        val pkg = ri.activityInfo?.packageName ?: continue
+        if (pkg == ctx.packageName || !seen.add(pkg)) continue
+        val label = runCatching { ri.loadLabel(pm).toString().trim() }.getOrDefault(pkg).ifEmpty { pkg }
+        val lowerPkg = pkg.lowercase()
+        val isChat = chatPkgHints.any { lowerPkg.contains(it) }
+        val iconBmp = runCatching {
+            ri.loadIcon(pm).toBitmap(width = 96, height = 96).asImageBitmap()
+        }.getOrNull()
+        list.add(InstalledAppItem(pkg, label, isChat, iconBmp))
+    }
+    return list.sortedWith(compareByDescending<InstalledAppItem> { it.isChatPriority }.thenBy { it.label.lowercase() })
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeTab(
     isRunning: Boolean,
+    isAccessibilityMode: Boolean,
     isPaused: Boolean,
     isKeyboardOpen: Boolean,
     isBurstCapturing: Boolean,
@@ -444,12 +524,21 @@ private fun HomeTab(
     canOverlay: Boolean,
     canNotify: Boolean,
     hasApiKey: Boolean,
+    a11yConnected: Boolean,
+    autoWakeEnabled: Boolean,
+    boundAppPackages: List<String>,
+    onToggleAutoWake: (Boolean) -> Unit,
+    onUpdateBoundApps: (List<String>) -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onToggleBurst: () -> Unit,
     onGrantOverlay: () -> Unit,
     onGrantNotify: () -> Unit,
 ) {
+    val ctx = LocalContext.current
+    var showAppPicker by remember { mutableStateOf(false) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -457,6 +546,63 @@ private fun HomeTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Zero-prompt App Binding & Accessibility Auto-Wake card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("⚡ 綁定 App 自動喚醒（免授權框）", fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                    Switch(checked = autoWakeEnabled, onCheckedChange = onToggleAutoWake)
+                }
+                val ready = a11yConnected && autoWakeEnabled && boundAppPackages.isNotEmpty() && canOverlay && hasApiKey
+                Text(
+                    text = when {
+                        ready -> "✓ 已就緒（已綁定 ${boundAppPackages.size} 個 App）：平時免開 ContextLens，點通知進目標 App 即自動翻譯，離開自動休眠。"
+                        !a11yConnected -> "只需開啟一次「無障礙權限」並勾選要綁定的 App（如 Bubble、WhatsApp），以後點通知進去直接開始翻譯，不再跳錄製確認框。"
+                        boundAppPackages.isEmpty() -> "無障礙權限已開啟 ✓，請點下方「選擇綁定 App」勾選你要自動翻譯的 App。"
+                        !canOverlay -> "請先授權「顯示在其他應用程式上層」。"
+                        !hasApiKey -> "請先至「設定」填入 API Key。"
+                        else -> "已暫停自動喚醒，打開上方開關即可恢復。"
+                    },
+                    fontSize = 12.sp,
+                    color = if (ready) Color(0xFF5CE1A0) else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { showAppPicker = true },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("綁定 App（${boundAppPackages.size}）", fontSize = 12.5.sp)
+                    }
+                    if (!a11yConnected) {
+                        Button(
+                            onClick = onOpenAccessibilitySettings,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("開啟無障礙權限", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = onOpenAccessibilitySettings,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("✓ 無障礙已開啟", fontSize = 12.5.sp, color = Color(0xFF5CE1A0))
+                        }
+                    }
+                }
+            }
+        }
+
         Card(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             shape = RoundedCornerShape(16.dp),
@@ -470,8 +616,9 @@ private fun HomeTab(
                         isRunning && bgTranslateTotal > 0 -> "⚡ 背景批次翻譯中（$bgTranslateDone / $bgTranslateTotal）"
                         isRunning && isPaused -> "⏸ 已暫停（可於頂部通知點「開啟」）"
                         isRunning && isKeyboardOpen -> "⌨ 鍵盤開啟中（點懸浮球「韓」翻回覆）"
-                        isRunning -> "● 自動翻譯執行中"
-                        else -> "○ 尚未啟動"
+                        isRunning && isAccessibilityMode -> "● 無障礙自動翻譯待命／執行中"
+                        isRunning -> "● 螢幕錄製翻譯執行中"
+                        else -> "○ 手動螢幕錄製模式（極速純掃描／錄影專用）"
                     },
                     color = when {
                         isRunning && isBurstCapturing -> Color(0xFF10B981)
@@ -566,6 +713,182 @@ private fun HomeTab(
                 Text("• 開啟鍵盤時：自動暫停翻譯並收起覆蓋，懸浮球變紫色「韓」；點一下直接依上下文翻成親切自然韓文並自動複製，點鍵盤剪貼簿即可貼上", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("• 極速純掃描中：懸浮球變綠色計數，正常速度滑動不打 API，撞到上次紀錄時震動提示「✓」，再點一下立即背景大包裝翻譯", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("• 長按懸浮球／點擊氣泡：暫時偷看韓文原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+
+    if (showAppPicker) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        var allApps by remember { mutableStateOf<List<InstalledAppItem>>(emptyList()) }
+        var loadingApps by remember { mutableStateOf(true) }
+        var search by remember { mutableStateOf("") }
+        var selected by remember(boundAppPackages) { mutableStateOf(boundAppPackages.toSet()) }
+
+        LaunchedEffect(Unit) {
+            allApps = withContext(Dispatchers.IO) { loadLaunchableApps(ctx) }
+            loadingApps = false
+        }
+
+        val filtered = remember(allApps, search, selected) {
+            val q = search.trim().lowercase()
+            allApps
+                .filter { q.isEmpty() || it.label.lowercase().contains(q) || it.packageName.lowercase().contains(q) }
+                .sortedWith(
+                    compareByDescending<InstalledAppItem> { it.packageName in selected }
+                        .thenByDescending { it.isChatPriority }
+                        .thenBy { it.label.lowercase() }
+                )
+        }
+
+        ModalBottomSheet(
+            onDismissRequest = { showAppPicker = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.82f)
+                    .padding(horizontal = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column {
+                        Text("選擇自動翻譯的 App", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                        Text(
+                            "進入已勾選的 App 時自動喚醒翻譯",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (selected.isNotEmpty()) {
+                        TextButton(onClick = { selected = emptySet() }) {
+                            Text("清空", fontSize = 12.5.sp)
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = { Text("搜尋 App…", fontSize = 13.5.sp) },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    trailingIcon = {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = { search = "" }) {
+                                Icon(Icons.Default.Close, contentDescription = "清除", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                if (loadingApps) {
+                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text("載入已安裝的 App…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        items(filtered, key = { it.packageName }) { item ->
+                            val checked = item.packageName in selected
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(
+                                        if (checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.28f)
+                                    )
+                                    .clickable {
+                                        selected = if (checked) selected - item.packageName else selected + item.packageName
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (item.icon != null) {
+                                    Image(
+                                        bitmap = item.icon,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)),
+                                    )
+                                } else {
+                                    ArtistAvatar(name = item.label, key = item.packageName, sizeDp = 38)
+                                }
+                                Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                                    Text(
+                                        text = item.label,
+                                        fontSize = 14.5.sp,
+                                        fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (item.isChatPriority && !checked) {
+                                        Text("推薦聊天 App", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
+                                    } else if (search.isNotBlank()) {
+                                        Text(
+                                            item.packageName,
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(if (checked) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                        .border(
+                                            width = 1.5.dp,
+                                            color = if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                            shape = CircleShape,
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (checked) {
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(15.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                Button(
+                    onClick = {
+                        onUpdateBoundApps(selected.toList())
+                        showAppPicker = false
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Text(
+                        text = if (selected.isEmpty()) "完成（未綁定）" else "儲存綁定（已選 ${selected.size} 個 App）",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.5.sp,
+                    )
+                }
+                Spacer(Modifier.height(18.dp))
             }
         }
     }
@@ -745,6 +1068,20 @@ private fun ArtistAvatar(name: String, key: String, sizeDp: Int = 44) {
 
 private fun formatRoomDateHeader(dateStr: String): String =
     dateStr.replace('-', '/')
+
+/**
+ * Deletes exported JSON / diagnostic log files created by this app inside `Download/ContextLens/`
+ * via Android's official MediaStore.Downloads API (zero extra storage permissions required).
+ */
+private suspend fun clearExportedJsonInDownloads(ctx: Context): Result<Int> =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val resolver = ctx.contentResolver
+            val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ? AND ${MediaStore.Downloads.DISPLAY_NAME} LIKE ?"
+            val args = arrayOf("%ContextLens%", "%.json")
+            resolver.delete(MediaStore.Downloads.EXTERNAL_CONTENT_URI, selection, args)
+        }
+    }
 
 /**
  * Automatically saves an exported UTF-8 JSON file into `Download/ContextLens/<fileName>` via
@@ -1729,12 +2066,15 @@ private fun SettingsTab(
     onTestProfile: suspend (ApiKeyProfile, RuntimeSettings) -> Pair<Boolean, String>,
     onSave: (RuntimeSettings) -> Unit,
     onClearCache: () -> Unit,
+    onClearLog: () -> Unit,
+    onClearExportedJson: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var s by remember(initial) { mutableStateOf(initial) }
     var showKeys by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ApiKeyProfile?>(null) }
     var isNewProfile by remember { mutableStateOf(false) }
+    var logLineCount by remember { mutableIntStateOf(DiagnosticLog.count()) }
 
     fun maskKey(k: String): String {
         val t = k.trim()
@@ -1935,6 +2275,21 @@ private fun SettingsTab(
         }
         OutlinedButton(onClick = onClearCache, modifier = Modifier.fillMaxWidth()) {
             Text("清除翻譯快取（目前 $cacheCount 筆）")
+        }
+        OutlinedButton(
+            onClick = {
+                onClearLog()
+                logLineCount = DiagnosticLog.count()
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("一鍵清除診斷 Log（目前 $logLineCount 行）")
+        }
+        OutlinedButton(
+            onClick = onClearExportedJson,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("一鍵清除匯出的 JSON／Log 檔（Download/ContextLens）")
         }
         Spacer(Modifier.height(12.dp))
     }

@@ -38,6 +38,20 @@ class SettingsStore(context: Context) {
         return m
     }
 
+    /**
+     * Ultra-fast (<1ms) non-encrypted read for AccessibilityService foreground-app checks so cold
+     * wakes never block on Android Keystore / EncryptedSharedPreferences initialization.
+     */
+    fun loadAutoWakeConfig(): Pair<Boolean, Set<String>> {
+        val enabled = prefs.getBoolean("auto_wake_enabled", true)
+        val pkgs = (prefs.getString("bound_app_packages", "") ?: "")
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return enabled to pkgs
+    }
+
     fun load(): RuntimeSettings {
         val baseUrl = (prefs.getString("api_base_url", RuntimeSettings.DEFAULT_BASE_URL) ?: RuntimeSettings.DEFAULT_BASE_URL)
             .trim().ifEmpty { RuntimeSettings.DEFAULT_BASE_URL }
@@ -101,6 +115,12 @@ class SettingsStore(context: Context) {
                 OverlayDisplayMode.valueOf(prefs.getString("display_mode", OverlayDisplayMode.OVERLAY.name) ?: OverlayDisplayMode.OVERLAY.name)
             }.getOrDefault(OverlayDisplayMode.OVERLAY),
             activeGlossaryId = prefs.getString("active_glossary_id", "korean_casual_v1") ?: "korean_casual_v1",
+            boundAppPackages = (prefs.getString("bound_app_packages", "") ?: "")
+                .split('\n')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct(),
+            autoWakeEnabled = prefs.getBoolean("auto_wake_enabled", true),
         )
     }
 
@@ -145,6 +165,8 @@ class SettingsStore(context: Context) {
             .putInt("context_window_size", settings.contextWindowSize.coerceIn(2, 30))
             .putString("display_mode", settings.displayMode.name)
             .putString("active_glossary_id", settings.activeGlossaryId)
+            .putString("bound_app_packages", settings.boundAppPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString("\n"))
+            .putBoolean("auto_wake_enabled", settings.autoWakeEnabled)
             .apply()
     }
 

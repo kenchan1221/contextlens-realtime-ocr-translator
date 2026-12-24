@@ -59,7 +59,7 @@ object LayoutSolver {
         obstacles: List<BoxRect>,
         measurer: TextMeasurer,
         minFontRatio: Float = 0.78f,
-        maxBubbleWidthRatio: Float = 0.78f,
+        maxBubbleWidthRatio: Float = 0.74f,
         minVerticalGapPx: Int = 6,
     ): List<PlacedBubble> {
         if (inputs.isEmpty()) return emptyList()
@@ -345,16 +345,18 @@ object LayoutSolver {
 
     fun estimateBaseFontPx(bubbles: List<DetectedBubble>, displayW: Int): Float {
         val singles = bubbles
-            .filter { !it.isQuoteCard && !it.clippedTop && !it.clippedBottom && it.quoteRect == null && it.bbox.h <= max(40, (displayW * 0.145f).toInt()) }
+            .filter { !it.isQuoteCard && !it.clippedTop && !it.clippedBottom && it.quoteRect == null && it.bbox.h <= max(36, (displayW * 0.125f).toInt()) }
             .map { it.bbox.h }
             .sorted()
-        val base = if (singles.isNotEmpty()) singles[singles.size / 2] * 0.43f else displayW * 0.041f
-        return base.coerceIn(displayW * 0.028f, displayW * 0.056f).coerceAtLeast(20f)
+        // Use lower-quartile of true 1-line bubbles so tall 2-line bubbles never inflate the font
+        // when their translation collapses to 1 line.
+        val base = if (singles.isNotEmpty()) singles[singles.size / 4] * 0.37f else displayW * 0.037f
+        return base.coerceIn(displayW * 0.028f, displayW * 0.042f).coerceAtLeast(18f)
     }
 
     private fun padding(fontPx: Float, displayW: Int): Pair<Float, Float> {
-        val px = (displayW * 0.030f).coerceIn(10f, 36f)
-        val py = (fontPx * 0.28f).coerceIn(6f, 22f)
+        val px = (displayW * 0.024f).coerceIn(8f, 28f)
+        val py = (fontPx * 0.24f).coerceIn(5f, 18f)
         return px to py
     }
 

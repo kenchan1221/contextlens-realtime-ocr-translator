@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">ContextLens</string>
+    <string name="accessibility_service_desc">偵測已綁定的聊天 App 自動喚醒與休眠即時翻譯，並使用 Android 官方截圖／文字節點 API 避免每次彈出螢幕錄製授權框。絕不收集密碼或上傳圖片。</string>
 </resources>

@@ -5,27 +5,32 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
 /**
- * Thread-safe diagnostic ring buffer backed by an app-private rolling log file (`filesDir/diagnostic.log`).
- * Persists the latest 500 structured OCR/timeline/sorting lines across app restarts until exported or cleared.
+ * Thread-safe persistent diagnostic log backed by `filesDir/diagnostic.log`.
+ * Appends continuously across app restarts until explicitly cleared from Settings.
  */
 object DiagnosticLog {
-    private const val MAX_LINES = 500
+    private const val MAX_FILE_BYTES = 10L * 1024L * 1024L // 10 MB safety ceiling
     private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
     private val lock = Any()
-    private val buffer = ArrayDeque<String>(MAX_LINES + 16)
+    private val memoryLines = ArrayList<String>(256)
     @Volatile
     private var logFile: File? = null
+    @Volatile
+    private var lineCount: Int = 0
 
     fun init(storageDir: File) {
         synchronized(lock) {
             storageDir.mkdirs()
             val f = File(storageDir, "diagnostic.log")
             logFile = f
-            if (buffer.isEmpty() && f.isFile) {
+            if (f.isFile) {
                 runCatching {
-                    val existing = f.readLines(Charsets.UTF_8).takeLast(MAX_LINES)
-                    buffer.addAll(existing)
+                    var cnt = 0
+                    f.forEachLine(Charsets.UTF_8) { cnt++ }
+                    lineCount = cnt
                 }
+            } else {
+                lineCount = memoryLines.size
             }
         }
     }
@@ -34,29 +39,40 @@ object DiagnosticLog {
         val ts = LocalTime.now().format(TIME_FMT)
         val line = "[$ts][$tag] $message"
         synchronized(lock) {
-            if (buffer.size >= MAX_LINES) buffer.removeFirst()
-            buffer.addLast(line)
             val f = logFile
             if (f != null) {
                 runCatching {
-                    if (f.length() > 160_000L) {
-                        f.writeText(buffer.joinToString("\n") + "\n", Charsets.UTF_8)
+                    if (f.length() > MAX_FILE_BYTES) {
+                        val tail = f.readLines(Charsets.UTF_8).takeLast(20_000)
+                        f.writeText(tail.joinToString("\n") + "\n" + line + "\n", Charsets.UTF_8)
+                        lineCount = tail.size + 1
                     } else {
                         f.appendText(line + "\n", Charsets.UTF_8)
+                        lineCount++
                     }
                 }
+            } else {
+                memoryLines.add(line)
+                lineCount = memoryLines.size
             }
         }
     }
 
     fun dump(): String = synchronized(lock) {
-        if (buffer.isEmpty()) "(尚無診斷紀錄)" else buffer.joinToString("\n")
+        val f = logFile
+        if (f != null && f.isFile) {
+            val txt = runCatching { f.readText(Charsets.UTF_8) }.getOrNull().orEmpty().trimEnd()
+            if (txt.isEmpty()) "(尚無診斷紀錄)" else txt
+        } else {
+            if (memoryLines.isEmpty()) "(尚無診斷紀錄)" else memoryLines.joinToString("\n")
+        }
     }
 
-    fun count(): Int = synchronized(lock) { buffer.size }
+    fun count(): Int = synchronized(lock) { lineCount }
 
     fun clear() = synchronized(lock) {
-        buffer.clear()
+        memoryLines.clear()
+        lineCount = 0
         runCatching { logFile?.delete() }
     }
 }

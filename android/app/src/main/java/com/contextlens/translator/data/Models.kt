@@ -329,6 +329,8 @@ data class RuntimeSettings(
     val contextWindowSize: Int = 14,
     val displayMode: OverlayDisplayMode = OverlayDisplayMode.OVERLAY,
     val activeGlossaryId: String = "korean_casual_v1",
+    val boundAppPackages: List<String> = emptyList(),
+    val autoWakeEnabled: Boolean = true,
 ) {
     /** Returns the single user-selected active API profile (never silently falls back to another key). */
     fun activeProfile(): ApiKeyProfile? {
@@ -358,6 +360,7 @@ data class RuntimeSettings(
 
 data class OverlaySnapshot(
     val isRunning: Boolean = false,
+    val isAccessibilityMode: Boolean = false,
     val isPaused: Boolean = false,
     val isKeyboardOpen: Boolean = false,
     val isBurstCapturing: Boolean = false,
