@@ -7,6 +7,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.contextlens.translator.service.ContextLensAccessibilityService
 import com.contextlens.translator.service.TranslatorOverlayService
 
 /**
@@ -21,12 +22,22 @@ class ProjectionGrantActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ContextLensAccessibilityService.setProjectionGrantInProgress(true)
         requestedAction = intent.getStringExtra(EXTRA_AFTER_ACTION) ?: ACTION_RECORD
         includeOverlays = intent.getBooleanExtra(EXTRA_INCLUDE_OVERLAYS, false)
 
-        val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mgr.createScreenCaptureIntent(), REQ_PROJECTION)
+        if (savedInstanceState == null) {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            @Suppress("DEPRECATION")
+            startActivityForResult(mgr.createScreenCaptureIntent(), REQ_PROJECTION)
+        }
+    }
+
+    override fun onDestroy() {
+        if (!isChangingConfigurations) {
+            ContextLensAccessibilityService.setProjectionGrantInProgress(false)
+        }
+        super.onDestroy()
     }
 
     @Deprecated("Deprecated in Java")

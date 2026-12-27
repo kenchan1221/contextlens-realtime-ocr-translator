@@ -111,7 +111,7 @@ class DeepSeekClient(
             ApiProtocol.ANTHROPIC -> {
                 val body = buildJsonObject {
                     put("model", model)
-                    put("max_tokens", 2048)
+                    put("max_tokens", 6144)
                     put("temperature", temperature)
                     put("system", systemInstruction)
                     putJsonArray("messages") {
@@ -145,7 +145,7 @@ class DeepSeekClient(
                     }
                     putJsonObject("generationConfig") {
                         put("temperature", temperature)
-                        put("maxOutputTokens", 2048)
+                        put("maxOutputTokens", 6144)
                         put("responseMimeType", "application/json")
                     }
                 }
@@ -302,7 +302,7 @@ class DeepSeekClient(
                                 if (delta.isNotEmpty()) {
                                     val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
                                     for (rawObj in scanner.append(delta)) {
-                                        val parsed = parseSingleObject(rawObj, reqById, route, elapsedMs)
+                                        val parsed = parseSingleObject(rawObj, reqById, effectiveRoute, elapsedMs, settings.userNickname)
                                         if (parsed != null && parsed.id !in emitted) {
                                             emitted[parsed.id] = parsed
                                             onPartial?.invoke(parsed)
@@ -314,7 +314,7 @@ class DeepSeekClient(
                             val fullText = scanner.fullText()
                             if (emitted.size < items.size && fullText.isNotBlank()) {
                                 runCatching {
-                                    parseTranslations(fullText, items, route, finalMs)
+                                    parseTranslations(fullText, items, effectiveRoute, finalMs, settings.userNickname)
                                 }.getOrDefault(emptyList()).forEach { tr ->
                                     if (tr.id !in emitted) {
                                         emitted[tr.id] = tr
@@ -337,7 +337,7 @@ class DeepSeekClient(
                                 if (attempt < maxRetries) { shouldRetry = true; retryDelayMs = 450L }
                                 else throw lastError!!
                             } else {
-                                val parsed = parseTranslations(rawText, items, effectiveRoute, elapsedMs)
+                                val parsed = parseTranslations(rawText, items, effectiveRoute, elapsedMs, settings.userNickname)
                                 if (onPartial != null) {
                                     for (tr in parsed) onPartial.invoke(tr)
                                 }
@@ -359,7 +359,7 @@ class DeepSeekClient(
                             when (code) {
                                 401, 403 -> throw DeepSeekApiException("DEEPSEEK_API_KEY 無效或無權限", code)
                                 402 -> throw DeepSeekApiException("DeepSeek 帳戶餘額不足（HTTP 402）", code)
-                                404 -> throw DeepSeekApiException("找不到模型「${route.model}」或端點（HTTP 404）", code)
+                                404 -> throw DeepSeekApiException("找不到模型「$effectiveModel」或端點（HTTP 404）", code)
                                 else -> throw DeepSeekApiException("DeepSeek HTTP $code: $errMsg", code)
                             }
                         }
@@ -596,7 +596,8 @@ class DeepSeekClient(
         }
         appendLine("風格：$style")
         if (settings.userNickname.isNotBlank()) {
-            appendLine("讀者暱稱：「${settings.userNickname.trim()}」，出現時原樣保留勿翻譯。")
+            val nick = settings.userNickname.trim()
+            appendLine("讀者暱稱：「$nick」。若訊息中出現 [[USER]] 或「$nick」，代表對方正在稱呼讀者本人（第二人稱對象），請自然融入句中語序，並在譯文中原樣保留 [[USER]]，絕對不要翻譯、改寫或省略其中的文字與 Emoji。")
         }
         val fandom = settings.fandomName.ifBlank { glossary.fandomName }
         if (fandom.isNotBlank()) {
@@ -609,10 +610,11 @@ class DeepSeekClient(
         appendLine("規則：")
         appendLine("1. `context` 僅供理解語境勿輸出；`glossary` 為本批命中詞彙請優先採用。")
         appendLine("2. 含 `reply_to` 時務必嚴格結合引用立場，短句勿把肯定／否定翻反。")
-        appendLine("3. `translation` 精煉自然、勿加括號解釋、勿用粵語口語字（係/咁/咗/唔/嘅）、勿殘留韓文字母；子音詞（ㅋㅋㅋ/ㅠㅠ/ㅂㅂ/ㄱㅇㅇ/ㄹㅇ）譯為自然中文。")
-        appendLine("4. 僅在有明顯語氣時填 `tone_note`（2～6 字），僅有值得補充的梗／縮寫時填 `slang_notes`；無則省略該欄位以加快速度。")
-        appendLine("5. 依上下文修補輕微 OCR 錯字或漏空格。")
-        appendLine("6. 僅輸出一個合法 JSON 物件（無 Markdown 圍欄），依 `items` 順序逐一輸出 `translations`。")
+        appendLine("3. 韓文常省略主詞，請嚴格承接上一則氣泡或 `context` 的主詞與人稱，切勿擅自腦補成「我／你」；遇 `-아/어 주다`（如 `와줬어`、`해줬어`、`사줬어`）受惠語態時，代表「別人為說話者做某事」，絕對不可反轉主客體。")
+        appendLine("4. `translation` 精煉自然、勿加括號解釋、勿用粵語口語字（係/咁/咗/唔/嘅）、勿殘留韓文字母；子音詞（ㅋㅋㅋ/ㅠㅠ/ㅂㅂ/ㄱㅇㅇ/ㄹㅇ）譯為自然中文；常見韓文日常與偶像圈縮寫須準確意譯（如 `헤메`=妝髮、`혈스`=血糖飆升／飯氣攻心想睡、`가대축`=歌謠大祝祭、`계후`=煎荷包蛋、`자컨`=自製內容／團綜）。")
+        appendLine("5. 僅在有明顯語氣時填 `tone_note`（2～6 字），僅有值得補充的梗／縮寫時填 `slang_notes`；無則省略該欄位以加快速度。")
+        appendLine("6. 依上下文修補輕微 OCR 錯字或漏空格。")
+        appendLine("7. 僅輸出一個合法 JSON 物件（無 Markdown 圍欄），依 `items` 順序逐一輸出 `translations`。")
         appendLine("""EXAMPLE JSON: {"translations":[{"id":"b_01","translation":"三點半了","tone_note":"驚訝"},{"id":"b_02","translation":"午餐推薦","slang_notes":[{"term":"점메추","meaning":"午餐菜單推薦"}]}]}""")
     }
 
@@ -627,6 +629,7 @@ class DeepSeekClient(
     ): JsonObject {
         val matchedMap = linkedMapOf<String, String>()
         items.forEach { it.matchedTerms.forEach { m -> matchedMap[m.term] = m.meaning } }
+        val nick = settings.userNickname.trim()
 
         val userPayload = buildJsonObject {
             if (matchedMap.isNotEmpty()) {
@@ -637,10 +640,11 @@ class DeepSeekClient(
             if (contextWindow.isNotEmpty()) {
                 putJsonArray("context") {
                     contextWindow.forEach { turn ->
+                        val maskedText = maskNickname(turn.text, nick)
                         if (turn.replyTo.isNotBlank()) {
-                            add(JsonPrimitive("[回覆:${turn.replyTo}] ${turn.text}"))
+                            add(JsonPrimitive("[回覆:${maskNickname(turn.replyTo, nick)}] $maskedText"))
                         } else {
-                            add(JsonPrimitive(turn.text))
+                            add(JsonPrimitive(maskedText))
                         }
                     }
                 }
@@ -650,9 +654,9 @@ class DeepSeekClient(
                     add(
                         buildJsonObject {
                             put("id", item.id)
-                            put("text", item.normalizedText)
+                            put("text", maskNickname(item.normalizedText, nick))
                             if (item.replyToText.isNotBlank()) {
-                                put("reply_to", item.replyToText)
+                                put("reply_to", maskNickname(item.replyToText, nick))
                             }
                             if (item.toneCues.isNotEmpty()) {
                                 put("tone_cues", JsonArray(item.toneCues.map { JsonPrimitive(it) }))
@@ -719,9 +723,10 @@ class DeepSeekClient(
         reqById: Map<String, TranslationRequestItem>,
         route: RouteDecision,
         elapsedMs: Long,
+        userNickname: String = "",
     ): TranslationResult? = runCatching {
         val obj = json.parseToJsonElement(rawObj).jsonObject
-        toResult(obj, reqById, route, elapsedMs)
+        toResult(obj, reqById, route, elapsedMs, userNickname)
     }.getOrNull()
 
     private fun toResult(
@@ -729,10 +734,12 @@ class DeepSeekClient(
         reqById: Map<String, TranslationRequestItem>,
         route: RouteDecision,
         elapsedMs: Long,
+        userNickname: String = "",
     ): TranslationResult? {
         val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
         val req = reqById[id] ?: return null
-        val tr = obj["translation"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawTr = obj["translation"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val tr = restoreNickname(rawTr, userNickname)
         if (tr.isEmpty()) return null
         val tone = obj["tone_note"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val notes = obj["slang_notes"]?.let { el ->
@@ -762,6 +769,7 @@ class DeepSeekClient(
         requested: List<TranslationRequestItem>,
         route: RouteDecision,
         elapsedMs: Long,
+        userNickname: String = "",
     ): List<TranslationResult> {
         val cleaned = FENCE_RE.replace(rawText.trim(), "").trim()
         val root = json.parseToJsonElement(cleaned).jsonObject
@@ -770,7 +778,7 @@ class DeepSeekClient(
         val byId = linkedMapOf<String, TranslationResult>()
         for (el in arr) {
             val obj = el as? JsonObject ?: continue
-            val res = toResult(obj, reqById, route, elapsedMs) ?: continue
+            val res = toResult(obj, reqById, route, elapsedMs, userNickname) ?: continue
             byId[res.id] = res
         }
         return requested.mapNotNull { byId[it.id] }
@@ -779,6 +787,36 @@ class DeepSeekClient(
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
         private val FENCE_RE = Regex("^```(?:json)?\\s*|\\s*```$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val USER_TOKEN_RE = Regex("""\[\[\s*USER\s*\]\]""", RegexOption.IGNORE_CASE)
+        private const val USER_TOKEN = "[[USER]]"
+
+        /**
+         * Masks the user's nickname (including emoji, tolerating missing U+FE0F variation selectors)
+         * with `[[USER]]` so the LLM understands the 2nd-person addressee for natural grammar while
+         * never translating or dropping emojis.
+         */
+        internal fun maskNickname(text: String, nickname: String): String {
+            val nick = nickname.trim()
+            if (nick.isEmpty() || text.isEmpty()) return text
+            var out = text.replace(nick, USER_TOKEN)
+            val strippedNick = nick.replace("\uFE0F", "")
+            if (strippedNick.isNotEmpty() && strippedNick != nick) {
+                out = out.replace(strippedNick, USER_TOKEN)
+            }
+            return out
+        }
+
+        /** Restores `[[USER]]` (and any variation-selector-stripped nickname) back to exact `nickname`. */
+        internal fun restoreNickname(text: String, nickname: String): String {
+            val nick = nickname.trim()
+            if (nick.isEmpty() || text.isEmpty()) return text
+            var out = USER_TOKEN_RE.replace(text, Regex.escapeReplacement(nick))
+            val strippedNick = nick.replace("\uFE0F", "")
+            if (strippedNick.isNotEmpty() && strippedNick != nick && !out.contains(nick) && out.contains(strippedNick)) {
+                out = out.replace(strippedNick, nick)
+            }
+            return out
+        }
     }
 }
 

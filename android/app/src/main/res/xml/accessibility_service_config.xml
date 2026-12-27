@@ -3,7 +3,9 @@
     android:accessibilityEventTypes="typeWindowStateChanged|typeViewScrolled|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
+    android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
-    android:canTakeScreenshot="true"
     android:description="@string/accessibility_service_desc"
-    android:notificationTimeout="80" />
+    android:notificationTimeout="50" />
+<!-- Screenshot capture disabled in A1 direct text-tree mode (saves battery & CPU):
+     android:canTakeScreenshot="true" -->

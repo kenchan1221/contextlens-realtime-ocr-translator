@@ -60,22 +60,56 @@ class GlossaryEngine(
     }
 
     fun loadInitial(context: Context, activeId: String) {
-        val dir = storageDir
-        if (dir != null) {
-            val saved = File(dir, "$activeId.json")
-            if (saved.isFile) {
-                runCatching { parseAndActivate(saved.readText(Charsets.UTF_8), persist = false) }
-                    .onSuccess { return }
-            }
-        }
         val assetText = runCatching {
             context.assets.open("glossaries/korean_casual_v1.json").bufferedReader(Charsets.UTF_8).use {
                 it.readText()
             }
         }.getOrNull()
+        val bundledPack = assetText?.let {
+            runCatching { json.decodeFromString<GlossaryPack>(it) }.getOrNull()
+        }
+
+        val dir = storageDir
+        if (dir != null) {
+            val savedFile = File(dir, "$activeId.json")
+            if (savedFile.isFile) {
+                val savedPack = runCatching {
+                    json.decodeFromString<GlossaryPack>(savedFile.readText(Charsets.UTF_8))
+                }.getOrNull()
+                if (savedPack != null) {
+                    val effective = if (
+                        bundledPack != null &&
+                        savedPack.id == bundledPack.id &&
+                        savedPack.version != bundledPack.version
+                    ) {
+                        mergeBundledUpgrade(savedPack, bundledPack)
+                    } else {
+                        savedPack
+                    }
+                    setPack(effective, persist = effective !== savedPack)
+                    return
+                }
+            }
+        }
         if (assetText != null) {
             runCatching { parseAndActivate(assetText, persist = false) }
         }
+    }
+
+    internal fun mergeBundledUpgrade(saved: GlossaryPack, bundled: GlossaryPack): GlossaryPack {
+        val mergedTerms = LinkedHashMap<String, String>(bundled.terms.size + saved.terms.size)
+        mergedTerms.putAll(bundled.terms)
+        // User's custom or edited entries take precedence over bundled defaults
+        mergedTerms.putAll(saved.terms)
+
+        val existingPatterns = saved.regexRules.mapTo(HashSet()) { it.pattern }
+        val mergedRules = saved.regexRules + bundled.regexRules.filter { it.pattern !in existingPatterns }
+
+        return saved.copy(
+            version = bundled.version,
+            terms = mergedTerms,
+            regexRules = mergedRules.filter { r -> runCatching { Regex(r.pattern) }.isSuccess },
+        )
     }
 
     fun listSavedPacks(): List<GlossaryPack> {

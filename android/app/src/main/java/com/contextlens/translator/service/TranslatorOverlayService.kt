@@ -143,27 +143,39 @@ class TranslatorOverlayService : Service() {
     @Volatile
     private var osImeTopScreenY = -1
     private var bubbleView: View? = null
-    private var bubbleBg: GradientDrawable? = null
-    private var bubbleLabel: TextView? = null
+    private var bubbleOrbView: EditorialLensOrbView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var notesView: View? = null
     private var notesListContainer: LinearLayout? = null
     private var notesStatusView: TextView? = null
     private var quickMenuView: View? = null
     private var quickMenuParams: WindowManager.LayoutParams? = null
+    private var quickMenuStatusLabel: TextView? = null
     private var quickMenuPauseLabel: TextView? = null
-    private var quickMenuPauseIcon: TextView? = null
-    private var quickMenuPauseBadge: GradientDrawable? = null
+    private var quickMenuPauseIcon: EditorialMenuIconView? = null
     private var quickMenuBurstLabel: TextView? = null
+    private var quickMenuBurstIcon: EditorialMenuIconView? = null
+    private var quickMenuBurstTag: TextView? = null
+    private var quickMenuAutoScrollLabel: TextView? = null
+    private var quickMenuAutoScrollIcon: EditorialMenuIconView? = null
+    private var quickMenuAutoScrollTag: TextView? = null
+    private var quickMenuCalibrateRow: View? = null
+    private var quickMenuCalibrateLabel: TextView? = null
+    private var quickMenuCalibrateIcon: EditorialMenuIconView? = null
+    private var quickMenuCalibrateTag: TextView? = null
     private var quickMenuRecordLabel: TextView? = null
-    private var quickMenuRecordIcon: TextView? = null
-    private var quickMenuRecordBadge: GradientDrawable? = null
+    private var quickMenuRecordIcon: EditorialMenuIconView? = null
+    private var quickMenuRecordTag: TextView? = null
+    private var quickMenuReplyLabel: TextView? = null
+    private var quickMenuStopLabel: TextView? = null
     private var quickMenuVisible = false
     private var screenRecorder: MediaRecorder? = null
     private var recordPfd: ParcelFileDescriptor? = null
     private var recordUri: android.net.Uri? = null
     @Volatile
     private var isScreenRecording = false
+    @Volatile
+    private var isPhase1ScrollingToBottom = false
     @Volatile
     private var recordIncludeOverlays = false
     @Volatile
@@ -176,11 +188,16 @@ class TranslatorOverlayService : Service() {
     private var lastSharedFrame: Bitmap? = null
     private var replyToastView: View? = null
     private var replyToastParams: WindowManager.LayoutParams? = null
+    private var replyToastTitle: TextView? = null
     private var replyToastKorean: TextView? = null
     private var replyToastNote: TextView? = null
+    private var replyToastCycleBtn: TextView? = null
+    private var replyToastRestoreBtn: TextView? = null
     private var replyToastDismissJob: Job? = null
     private var lastAutoReplyDraft: String = ""
     private var lastAutoReplySuggestions: List<ReplySuggestion> = emptyList()
+    private var lastAutoReplyIndex: Int = 0
+    private var lastAutoReplyReplacedInPlace: Boolean = false
     private var replyCardView: View? = null
     private var replyCardParams: WindowManager.LayoutParams? = null
     private var replyDraftInput: EditText? = null
@@ -194,6 +211,20 @@ class TranslatorOverlayService : Service() {
     private var burstProducerJob: Job? = null
     private var burstConsumerJob: Job? = null
     private var burstDrainJob: Job? = null
+    private var a11yBurstJob: Job? = null
+    private var a11yBurstConsumerJob: Job? = null
+    private var a11yBurstSignal: Channel<Unit>? = null
+    private var a11yBurstSnapshotChannel: Channel<Pair<AccessibilityScreenSnapshot, Long>>? = null
+    private var a11yPrefetchJob: Job? = null
+    private var a11yPrefetchSignal: Channel<Int>? = null
+    private val a11yPrefetchSemaphore = kotlinx.coroutines.sync.Semaphore(2)
+    private var autoScrollBurstJob: Job? = null
+    private var isAutoScrollingBurst = false
+    private var autoCalibrateJob: Job? = null
+    private var isAutoCalibratingPending = false
+    private var cachedPendingBadgeCount = 0
+    private var lastContentProbeMs = 0L
+    private var lastA11ySig: String = ""
     private var burstFrameChannel: Channel<Bitmap>? = null
     private val burstQueuedCount = AtomicInteger(0)
     private var bgTranslateJob: Job? = null
@@ -211,14 +242,16 @@ class TranslatorOverlayService : Service() {
     private var a11yProbedOnce = false
     private var isCapturedContentVisible = true
     private var isKeyboardOpen = false
-    private var isBurstCapturing = false
-    private var burstCapturedCount = 0
-    private var burstSyncedAlerted = false
-    private val burstTouchedSessions = linkedSetOf<Long>()
-    private val burstBaselineBySession = hashMapOf<Long, Set<Long>>()
-    private var bgTranslateDone = 0
-    private var bgTranslateTotal = 0
-    private var bgTranslateArtist = ""
+    @Volatile private var isBurstCapturing = false
+    @Volatile private var burstCapturedCount = 0
+    @Volatile private var burstSyncedAlerted = false
+    @Volatile private var burstSawUnseenZone = false
+    private val burstTouchedSessions = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private val burstBaselineBySession = java.util.concurrent.ConcurrentHashMap<Long, Set<Long>>()
+    private val recordSurfaceLock = Any()
+    private val bgTranslateDone: Int get() = _state.value.bgTranslateDone
+    private val bgTranslateTotal: Int get() = _state.value.bgTranslateTotal
+    private val bgTranslateArtist: String get() = _state.value.activeArtistName
     private var keyboardClosedStreak = 0
     private var overlayHiddenByUser = false
     private var notesVisible = false
@@ -233,12 +266,18 @@ class TranslatorOverlayService : Service() {
         override fun onStop() {
             mainHandler.post {
                 stopScreenRecording(announce = false)
-                _state.update { it.copy(statusText = "螢幕擷取已停止") }
-                stopSelf()
+                if (isAccessibilityMode) {
+                    teardownProjection()
+                    _state.update { it.copy(statusText = "螢幕錄製權限已結束，維持 A1 直讀模式") }
+                } else {
+                    _state.update { it.copy(statusText = "螢幕擷取已停止") }
+                    stopSelf()
+                }
             }
         }
 
         override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            if (isAccessibilityMode) return
             mainHandler.post { handleCapturedContentVisibilityChanged(isVisible) }
         }
     }
@@ -250,6 +289,8 @@ class TranslatorOverlayService : Service() {
             // Single-app screen share moved to Recents / Home / background — auto-hide ALL overlays immediately
             scanJob?.cancel()
             replyJob?.cancel()
+            stopAccessibilityPrefetcher()
+            stopAutoScrollBurst()
             isScanning = false
             isTranslatingReply = false
             autoPendingScan = false
@@ -269,18 +310,31 @@ class TranslatorOverlayService : Service() {
             }
         } else {
             // User returned to the shared app — seamlessly restore floating orb & auto-translation
+            isStopping = false
+            overlayHiddenByUser = false
+            isPaused = false
+            lastA11ySig = ""
+            emptyHeaderRetryCount = 0
             updatePillAppearance()
             bubbleView?.visibility = View.VISIBLE
             _state.update {
                 it.copy(
+                    isPaused = false,
                     statusText = when {
-                        isPaused -> "已暫停（點懸浮球開啟功能表即可恢復）"
                         isBurstCapturing -> "純掃描中（並行抓幀）"
                         else -> "自動監控中"
                     }
                 )
             }
-            if (!isPaused && !isBurstCapturing && !overlayHiddenByUser && !isKeyboardOpen) {
+            if (!isBurstCapturing && !isKeyboardOpen) {
+                if (isAccessibilityMode && a11yPrefetchJob == null) {
+                    val sig = Channel<Int>(Channel.CONFLATED)
+                    a11yPrefetchSignal = sig
+                    a11yPrefetchJob = serviceScope.launch { runAccessibilityScrollPrefetcher(sig) }
+                }
+                if (autoLoopJob?.isActive != true) {
+                    applySettings()
+                }
                 diffTracker.reset()
                 autoPendingScan = true
                 lastAutoChangeMs = System.currentTimeMillis() - 250L
@@ -301,6 +355,10 @@ class TranslatorOverlayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                com.contextlens.translator.data.DiagnosticLog.log("SVC", "ACTION_STOP (a11y=$isAccessibilityMode)")
+                isStopping = true
+                clearNotificationNow()
+                ContextLensAccessibilityService.suppressAutoWakeForCurrentApp()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -332,9 +390,16 @@ class TranslatorOverlayService : Service() {
             }
             ACTION_ACCESSIBILITY_SLEEP -> {
                 if (isAccessibilityMode) {
+                    if (!isScreenRecording && !isBurstCapturing && bgTranslateTotal == 0) {
+                        com.contextlens.translator.data.DiagnosticLog.log("SVC", "Auto-stopping service (bound app backgrounded)")
+                        isStopping = true
+                        clearNotificationNow()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                     handleCapturedContentVisibilityChanged(false)
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_UPGRADE_PROJECTION -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -345,13 +410,18 @@ class TranslatorOverlayService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
-                    return START_STICKY
+                    ensureForegroundBeforeEarlyStop()
+                    return START_NOT_STICKY
                 }
                 val afterAction = intent.getStringExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_AFTER_ACTION)
                 val incOverlays = intent.getBooleanExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_INCLUDE_OVERLAYS, false)
 
-                isAccessibilityMode = false
-                unregisterAccessibilityHooks()
+                val keepA11y = isAccessibilityMode && ContextLensAccessibilityService.instance != null
+                com.contextlens.translator.data.DiagnosticLog.log("SVC", "ACTION_UPGRADE_PROJECTION keepA11y=$keepA11y after=$afterAction incOverlay=$incOverlays")
+                if (!keepA11y) {
+                    isAccessibilityMode = false
+                    unregisterAccessibilityHooks()
+                }
                 ServiceCompat.startForeground(
                     this,
                     NOTIF_ID,
@@ -366,7 +436,7 @@ class TranslatorOverlayService : Service() {
                 if (bubbleView == null) attachOverlayViews()
                 updatePillAppearance()
                 applySettings()
-                _state.update { it.copy(isRunning = true, isAccessibilityMode = false) }
+                _state.update { it.copy(isRunning = true, isAccessibilityMode = keepA11y) }
                 when (afterAction) {
                     com.contextlens.translator.ProjectionGrantActivity.ACTION_RECORD -> {
                         mainHandler.postDelayed({ startScreenRecording(includeOverlays = incOverlays) }, 120L)
@@ -378,10 +448,15 @@ class TranslatorOverlayService : Service() {
                 return START_STICKY
             }
             ACTION_START_ACCESSIBILITY -> {
-                if (!Settings.canDrawOverlays(this) || ContextLensAccessibilityService.instance == null) {
+                val a11ySvc = ContextLensAccessibilityService.instance
+                if (!Settings.canDrawOverlays(this) || a11ySvc == null || !a11ySvc.isInBoundApp()) {
+                    ensureForegroundBeforeEarlyStop()
+                    isStopping = true
+                    clearNotificationNow()
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                isStopping = false
                 isAccessibilityMode = true
                 a11yProbedOnce = false
                 isCapturedContentVisible = true
@@ -391,9 +466,6 @@ class TranslatorOverlayService : Service() {
                 isScreenRecording = false
                 burstCapturedCount = 0
                 burstSyncedAlerted = false
-                bgTranslateDone = 0
-                bgTranslateTotal = 0
-                bgTranslateArtist = ""
                 keyboardClosedStreak = 0
                 overlayHiddenByUser = false
                 lastInputBarRect = null
@@ -419,6 +491,8 @@ class TranslatorOverlayService : Service() {
                 attachOverlayViews()
                 updatePillAppearance()
                 applySettings()
+                autoPendingScan = true
+                lastAutoChangeMs = System.currentTimeMillis() - 120L
                 val s = app.settingsStore.load()
                 _state.update {
                     it.copy(
@@ -431,11 +505,13 @@ class TranslatorOverlayService : Service() {
                         displayMode = s.displayMode,
                     )
                 }
-                return START_STICKY
+                return START_NOT_STICKY
             }
             ACTION_START -> {
                 if (!Settings.canDrawOverlays(this)) {
+                    ensureForegroundBeforeEarlyStop()
                     _state.update { it.copy(isRunning = false, statusText = "缺少懸浮視窗權限") }
+                    clearNotificationNow()
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -449,6 +525,8 @@ class TranslatorOverlayService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
                 if (resultCode != Activity.RESULT_OK || resultData == null) {
+                    ensureForegroundBeforeEarlyStop()
+                    clearNotificationNow()
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -459,9 +537,6 @@ class TranslatorOverlayService : Service() {
                 isScreenRecording = false
                 burstCapturedCount = 0
                 burstSyncedAlerted = false
-                bgTranslateDone = 0
-                bgTranslateTotal = 0
-                bgTranslateArtist = ""
                 keyboardClosedStreak = 0
                 overlayHiddenByUser = false
                 lastInputBarRect = null
@@ -508,25 +583,56 @@ class TranslatorOverlayService : Service() {
         ContextLensAccessibilityService.onTargetAppScrolled = { dy ->
             mainHandler.post {
                 if (!isAccessibilityMode || !isCapturedContentVisible || isPaused || overlayHiddenByUser) return@post
+                if (isBurstCapturing) {
+                    a11yBurstSignal?.trySend(Unit)
+                    return@post
+                }
+                // Guard against synthetic dy=0 TYPE_VIEW_SCROLLED events (layout passes / image loads)
+                // when pills are already rendered and bubbles haven't actually moved — prevents flicker!
+                if (dy == 0 && (pillPool?.activeCount ?: 0) > 0 && lastPlaced.isNotEmpty()) {
+                    val a11y = ContextLensAccessibilityService.instance
+                    val quickSnap = a11y?.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul)
+                    if (quickSnap != null && quickSnap.bubbles.size == lastPlaced.size) {
+                        val samePos = quickSnap.bubbles.indices.all { i ->
+                            val cur = quickSnap.bubbles[i]
+                            val prev = lastPlaced[i]
+                            cur.ocrText == prev.source && abs(cur.bbox.top - prev.origRect.top) <= 2
+                        }
+                        if (samePos) return@post
+                    }
+                }
                 if ((pillPool?.activeCount ?: 0) > 0) {
                     pillPool?.clearAll()
                     lastPlaced = emptyList()
                     lastDetectedSig = null
+                    lastA11ySig = ""
                 }
                 if (dy != 0) {
                     cumulativeScrollDy = (cumulativeScrollDy - dy).coerceIn(-1200, 1200)
                 }
                 lastAutoChangeMs = System.currentTimeMillis()
                 autoPendingScan = true
+                // Feed background parallel prefetcher so slow scrolling pre-captures & pre-translates
+                a11yPrefetchSignal?.trySend(abs(dy))
             }
         }
         ContextLensAccessibilityService.onTargetAppWindowSwitched = {
             mainHandler.post {
                 if (!isAccessibilityMode || !isCapturedContentVisible || isPaused || overlayHiddenByUser || isKeyboardOpen) return@post
-                // Switching between chat list <-> chatroom inside the same app
+                if (isBurstCapturing) {
+                    a11yBurstSignal?.trySend(Unit)
+                    return@post
+                }
+                // Switching between chat list / image viewer <-> chatroom inside the same app:
+                // cancel any stale in-flight scan so the returning chatroom is never blocked.
+                scanJob?.cancel()
+                isScanning = false
+                emptyHeaderRetryCount = 0
                 pillPool?.clearAll()
                 lastPlaced = emptyList()
                 lastDetectedSig = null
+                lastA11ySig = ""
+                updatePillAppearance()
                 lastAutoChangeMs = System.currentTimeMillis()
                 autoPendingScan = true
             }
@@ -534,14 +640,45 @@ class TranslatorOverlayService : Service() {
         ContextLensAccessibilityService.onTargetAppContentChanged = {
             mainHandler.post {
                 if (!isAccessibilityMode || !isCapturedContentVisible || isPaused || overlayHiddenByUser || isKeyboardOpen) return@post
-                // CRITICAL: NEVER re-scan on generic content changes (e.g. blinking input cursor)
-                // once pills are already rendered on screen — that causes an infinite hide/show flicker loop!
-                // Only use content changes to catch chatroom messages finishing initial load while 0 pills are shown.
-                if ((pillPool?.activeCount ?: 0) > 0 || isScanning) return@post
+                if (isBurstCapturing) {
+                    a11yBurstSignal?.trySend(Unit)
+                    return@post
+                }
+                if (isScanning) return@post
                 val now = System.currentTimeMillis()
-                if ((now - lastAutoChangeMs) >= 350L) {
+                if ((pillPool?.activeCount ?: 0) == 0) {
+                    // Catch chatroom messages finishing initial load while 0 pills are shown.
+                    if ((now - lastAutoChangeMs) >= 350L) {
+                        lastAutoChangeMs = now
+                        autoPendingScan = true
+                    }
+                    return@post
+                }
+                // Live incoming message detection while pills are already on screen:
+                // Throttle to 450ms and compare actual bubble texts against `lastPlaced` so
+                // blinking cursors / layout passes never flicker, while brand-new incoming
+                // artist messages translate automatically within ~200ms without scrolling!
+                if ((now - lastContentProbeMs) < 450L) return@post
+                lastContentProbeMs = now
+                val a11y = ContextLensAccessibilityService.instance ?: return@post
+                val quickSnap = a11y.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul) ?: return@post
+                if (quickSnap.rejectReason.isNotEmpty() || quickSnap.bubbles.isEmpty()) return@post
+                val newTexts = quickSnap.bubbles.filter { !it.isMediaAnchor }.map { it.ocrText }
+                val oldTexts = lastPlaced.map { it.source }
+                if (newTexts != oldTexts) {
+                    lastA11ySig = ""
                     lastAutoChangeMs = now
                     autoPendingScan = true
+                }
+            }
+        }
+        ContextLensAccessibilityService.onSystemUiOpened = {
+            mainHandler.post {
+                if (isAutoScrollingBurst || isAutoCalibratingPending) {
+                    com.contextlens.translator.data.DiagnosticLog.log("AUTO_SCROLL", "SystemUI opened -> stopping active auto-scroll/calibrate")
+                    stopAutoScrollBurst()
+                    stopAutoCalibratePending()
+                    updatePillAppearance()
                 }
             }
         }
@@ -551,6 +688,7 @@ class TranslatorOverlayService : Service() {
         ContextLensAccessibilityService.onTargetAppScrolled = null
         ContextLensAccessibilityService.onTargetAppContentChanged = null
         ContextLensAccessibilityService.onTargetAppWindowSwitched = null
+        ContextLensAccessibilityService.onSystemUiOpened = null
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
@@ -677,31 +815,9 @@ class TranslatorOverlayService : Service() {
             isPreventAccidentalDismiss = { preventAccidentalDismiss },
         )
 
-        // 2. Sleek frosted floating orb (inspired by One UI 7 Air Command)
-        val sizePx = dp(46)
-        val container = FrameLayout(this)
-        val bg = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(COLOR_PILL_TRANSLATE_START, COLOR_PILL_TRANSLATE_END),
-        ).apply {
-            shape = GradientDrawable.OVAL
-            setStroke(dp(1), Color.argb(135, 255, 255, 255))
-        }
-        container.background = bg
-        container.elevation = dp(8).toFloat()
-        bubbleBg = bg
-
-        val lbl = TextView(this).apply {
-            text = "譯"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setShadowLayer(4f, 0f, 1f, Color.argb(90, 0, 0, 0))
-        }
-        container.addView(lbl, FrameLayout.LayoutParams(sizePx, sizePx))
-        bubbleLabel = lbl
-
+        // 2. Editorial warm-paper ceramic floating orb (48dp touch target, bespoke vector craft)
+        val sizePx = dp(48)
+        val orb = EditorialLensOrbView(this)
         val bp = WindowManager.LayoutParams(
             sizePx,
             sizePx,
@@ -710,15 +826,16 @@ class TranslatorOverlayService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenW - sizePx - dp(10)
+            x = screenW - sizePx - dp(8)
             y = (screenH * 0.42f).roundToInt()
         }
-        setupBubbleTouch(container, bp)
-        windowManager.addView(container, bp)
-        bubbleView = container
+        setupBubbleTouch(orb, bp)
+        windowManager.addView(orb, bp)
+        bubbleView = orb
+        bubbleOrbView = orb
         bubbleParams = bp
 
-        // 3. One UI 7 frosted quick-menu, auto-copy toast banner, notes drawer, & reply helper card
+        // 3. Editorial frosted paper quick-menu, auto-copy toast banner, notes drawer, & reply helper card
         buildQuickMenu()
         buildReplyToastBanner()
         buildNotesDrawer()
@@ -726,133 +843,189 @@ class TranslatorOverlayService : Service() {
     }
 
     private fun updatePillAppearance() {
-        val lbl = bubbleLabel
-        val bg = bubbleBg
-        if (isPaused) {
-            lbl?.text = "⏸"
-            lbl?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            bg?.colors = intArrayOf(COLOR_PILL_PAUSED_START, COLOR_PILL_PAUSED_END)
-            bg?.setStroke(dp(1), Color.argb(100, 255, 255, 255))
-            bubbleView?.alpha = 0.78f
-            applyRecordingChrome()
-            return
+        val orb = bubbleOrbView ?: return
+        val mode = when {
+            isPaused -> EditorialLensOrbView.Mode.PAUSED
+            isBurstCapturing && burstSyncedAlerted -> EditorialLensOrbView.Mode.BURST_SYNCED
+            isBurstCapturing -> EditorialLensOrbView.Mode.BURST
+            isKeyboardOpen -> EditorialLensOrbView.Mode.REPLY
+            isScanning || isTranslatingReply -> EditorialLensOrbView.Mode.SCANNING
+            else -> EditorialLensOrbView.Mode.IDLE
         }
-        bubbleView?.alpha = 1.0f
-        bg?.setStroke(dp(1), Color.argb(145, 255, 255, 255))
-        if (isBurstCapturing) {
-            val txt = when {
-                burstSyncedAlerted -> "✓"
-                burstCapturedCount > 0 -> "+${min(999, burstCapturedCount)}"
-                else -> "錄"
-            }
-            lbl?.text = txt
-            lbl?.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (txt.length >= 3) 12f else 15.5f)
-            bg?.colors = if (burstSyncedAlerted) {
-                intArrayOf(COLOR_PILL_BURST_SYNCED_START, COLOR_PILL_BURST_SYNCED_END)
-            } else {
-                intArrayOf(COLOR_PILL_BURST_START, COLOR_PILL_BURST_END)
-            }
-            applyRecordingChrome()
-            return
+        orb.updateState(
+            mode = mode,
+            burstCount = burstCapturedCount,
+            isRecording = isScreenRecording,
+        )
+        // Whisper-quiet opacity when idle; full presence when active or menu open
+        orb.alpha = when {
+            isPaused -> 0.80f
+            isScreenRecording || isBurstCapturing || isKeyboardOpen || isScanning || quickMenuVisible -> 1.0f
+            else -> 0.90f
         }
-        val label = when {
-            isScanning || isTranslatingReply -> "…"
-            isKeyboardOpen -> "韓"
-            else -> "譯"
-        }
-        lbl?.text = label
-        lbl?.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-        bg?.colors = if (isKeyboardOpen) {
-            intArrayOf(COLOR_PILL_REPLY_START, COLOR_PILL_REPLY_END)
-        } else {
-            intArrayOf(COLOR_PILL_TRANSLATE_START, COLOR_PILL_TRANSLATE_END)
-        }
-        applyRecordingChrome()
-    }
-
-    private fun applyRecordingChrome() {
-        if (isScreenRecording) {
-            bubbleBg?.setStroke(dp(3), Color.rgb(244, 63, 94))
-        } else {
-            bubbleBg?.setStroke(dp(1), Color.argb(if (isPaused) 100 else 135, 255, 255, 255))
-        }
+        if (quickMenuVisible) refreshQuickMenuState()
     }
 
     private fun buildQuickMenu() {
+        val inkPrimary = Color.rgb(35, 32, 28)       // #23201C sumi charcoal
+        val inkMuted = Color.rgb(126, 118, 107)      // #7E766B warm stone
+        val paperSurface = Color.argb(246, 250, 247, 242) // #FAF7F2 warm washi paper
+        val paperBorder = Color.rgb(224, 216, 203)   // #E0D8CB hairline rim
+        val dividerColor = Color.rgb(235, 228, 217)  // #EBE4D9
+        val iconTileBg = Color.rgb(240, 234, 224)    // #F0EAE0
+        val vermilionMuted = Color.rgb(172, 62, 42)  // #AC3E2A calm seal red
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(16), dp(12))
+            setPadding(dp(16), dp(13), dp(16), dp(12))
             background = GradientDrawable().apply {
-                setColor(Color.argb(232, 46, 48, 56)) // One UI 7 frosted dark slate
-                cornerRadius = dp(24).toFloat()
-                setStroke(dp(1), Color.argb(60, 255, 255, 255))
+                setColor(paperSurface)
+                cornerRadius = dp(20).toFloat()
+                setStroke(dp(1), paperBorder)
             }
-            elevation = dp(12).toFloat()
+            elevation = dp(14).toFloat()
             visibility = View.GONE
         }
 
+        // Editorial micro-header: tracked brand wordmark + live state indicator
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(0), dp(2), dp(9))
+        }
+        val brandWordmark = TextView(this).apply {
+            text = "CONTEXTLENS"
+            setTextColor(inkMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            letterSpacing = 0.14f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val statusTag = TextView(this).apply {
+            text = "自動翻譯"
+            setTextColor(inkMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+        }
+        quickMenuStatusLabel = statusTag
+        headerRow.addView(brandWordmark)
+        headerRow.addView(statusTag)
+        root.addView(headerRow)
+
+        fun hairlineDivider(): View = View(this).apply {
+            setBackgroundColor(dividerColor)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                max(1, (resources.displayMetrics.density * 0.75f).roundToInt()),
+            ).apply {
+                topMargin = dp(2)
+                bottomMargin = dp(4)
+            }
+        }
+        root.addView(hairlineDivider())
+
         fun menuRow(
-            iconText: String,
-            badgeStart: Int,
-            badgeEnd: Int,
+            glyph: EditorialMenuIconView.Glyph,
             titleText: String,
+            textColor: Int = inkPrimary,
+            iconInk: Int = inkPrimary,
+            iconBg: Int = iconTileBg,
             onClick: () -> Unit,
-        ): Triple<LinearLayout, TextView, Pair<TextView, GradientDrawable>> {
+        ): Triple<LinearLayout, TextView, Pair<EditorialMenuIconView, TextView>> {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4), dp(8), dp(6), dp(8))
+                setPadding(dp(2), dp(7), dp(2), dp(7))
                 setOnClickListener {
                     setQuickMenuVisible(false)
                     onClick()
                 }
             }
-            val badgeBg = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(badgeStart, badgeEnd),
-            ).apply { shape = GradientDrawable.OVAL }
-            val icon = TextView(this).apply {
-                text = iconText
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                background = badgeBg
-                layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            val icon = EditorialMenuIconView(this).apply {
+                configure(glyph, iconInk, iconBg)
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(32))
             }
             val title = TextView(this).apply {
                 text = titleText
-                setTextColor(Color.rgb(244, 246, 250))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTextColor(textColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 layoutParams = LinearLayout.LayoutParams(
+                    0,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    1f,
                 ).apply { marginStart = dp(12) }
+            }
+            val trailingTag = TextView(this).apply {
+                text = ""
+                setTextColor(inkMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                visibility = View.GONE
             }
             row.addView(icon)
             row.addView(title)
-            return Triple(row, title, icon to badgeBg)
+            row.addView(trailingTag)
+            return Triple(row, title, icon to trailingTag)
         }
 
-        val (pauseRow, pauseTitle, pauseIconPair) = menuRow(
-            "⏸", Color.rgb(245, 158, 11), Color.rgb(217, 119, 6), "暫停翻譯"
-        ) { setPaused(!isPaused) }
-        quickMenuPauseLabel = pauseTitle
-        quickMenuPauseIcon = pauseIconPair.first
-        quickMenuPauseBadge = pauseIconPair.second
-
-        val (burstRow, burstTitle, _) = menuRow(
-            "⚡", Color.rgb(16, 185, 129), Color.rgb(5, 150, 105), "極速純掃描"
+        val (pauseRow, pauseTitle, pausePair) = menuRow(
+            EditorialMenuIconView.Glyph.PAUSE, "暫停翻譯"
         ) {
+            com.contextlens.translator.data.DiagnosticLog.log("USER", "Menu: togglePause -> ${!isPaused}")
+            setPaused(!isPaused)
+        }
+        quickMenuPauseLabel = pauseTitle
+        quickMenuPauseIcon = pausePair.first
+
+        val (burstRow, burstTitle, burstPair) = menuRow(
+            EditorialMenuIconView.Glyph.BURST, "極速純掃描"
+        ) {
+            com.contextlens.translator.data.DiagnosticLog.log("USER", "Menu: toggleBurst currently=$isBurstCapturing a11y=$isAccessibilityMode")
             if (isPaused) setPaused(false)
             if (isBurstCapturing) stopBurstCaptureAndTranslate() else startBurstCapture()
         }
         quickMenuBurstLabel = burstTitle
+        quickMenuBurstIcon = burstPair.first
+        quickMenuBurstTag = burstPair.second
 
-        val (recordRow, recordTitle, recordIconPair) = menuRow(
-            "●", Color.rgb(244, 63, 94), Color.rgb(190, 18, 60), "錄影"
+        val (autoScrollRow, autoScrollTitle, autoScrollPair) = menuRow(
+            EditorialMenuIconView.Glyph.AUTO_SCROLL, "自動滑動收錄"
         ) {
+            com.contextlens.translator.data.DiagnosticLog.log("USER", "Menu: toggleAutoScrollBurst active=$isAutoScrollingBurst")
+            if (isPaused) setPaused(false)
+            if (isAutoScrollingBurst) {
+                stopBurstCaptureAndTranslate()
+            } else {
+                startAutoScrollBurstCapture()
+            }
+        }
+        quickMenuAutoScrollLabel = autoScrollTitle
+        quickMenuAutoScrollIcon = autoScrollPair.first
+        quickMenuAutoScrollTag = autoScrollPair.second
+
+        val (calibrateRow, calibrateTitle, calibratePair) = menuRow(
+            EditorialMenuIconView.Glyph.CALIBRATE, "自動校正未歸位"
+        ) {
+            if (!isAutoCalibratingPending && cachedPendingBadgeCount <= 0) return@menuRow
+            com.contextlens.translator.data.DiagnosticLog.log("USER", "Menu: toggleAutoCalibrate active=$isAutoCalibratingPending pending=$cachedPendingBadgeCount")
+            if (isPaused) setPaused(false)
+            if (isAutoCalibratingPending) {
+                stopAutoCalibratePending()
+                if (isBurstCapturing) stopBurstCaptureAndTranslate() else updatePillAppearance()
+            } else {
+                startAutoCalibratePending()
+            }
+        }
+        quickMenuCalibrateRow = calibrateRow
+        quickMenuCalibrateLabel = calibrateTitle
+        quickMenuCalibrateIcon = calibratePair.first
+        quickMenuCalibrateTag = calibratePair.second
+
+        val (recordRow, recordTitle, recordPair) = menuRow(
+            EditorialMenuIconView.Glyph.RECORD, "錄影"
+        ) {
+            com.contextlens.translator.data.DiagnosticLog.log("USER", "Menu: toggleRecord currently=$isScreenRecording a11y=$isAccessibilityMode")
             if (isScreenRecording) {
                 stopScreenRecording(announce = true)
             } else {
@@ -860,25 +1033,41 @@ class TranslatorOverlayService : Service() {
             }
         }
         quickMenuRecordLabel = recordTitle
-        quickMenuRecordIcon = recordIconPair.first
-        quickMenuRecordBadge = recordIconPair.second
+        quickMenuRecordIcon = recordPair.first
+        quickMenuRecordTag = recordPair.second
 
-        val (replyRow, _, _) = menuRow(
-            "韓", Color.rgb(139, 92, 246), Color.rgb(109, 40, 217), "韓文回覆助手"
-        ) { openReplyHelperManual() }
+        val (replyRow, replyTitle, _) = menuRow(
+            EditorialMenuIconView.Glyph.REPLY, "韓文回覆助手"
+        ) {
+            com.contextlens.translator.data.DiagnosticLog.log("USER", "Menu: openReplyHelper -> autoReadAndFill")
+            triggerReplyTranslate(preCapturedFrame = null, preRect = lastInputBarRect)
+        }
+        quickMenuReplyLabel = replyTitle
 
-        val (stopRow, _, _) = menuRow(
-            "✕", Color.rgb(239, 68, 68), Color.rgb(185, 28, 28), "結束服務"
-        ) { stopSelf() }
+        val (stopRow, stopTitle, _) = menuRow(
+            EditorialMenuIconView.Glyph.POWER,
+            "結束服務",
+            textColor = vermilionMuted,
+            iconInk = vermilionMuted,
+            iconBg = Color.rgb(246, 232, 228),
+        ) {
+            com.contextlens.translator.data.DiagnosticLog.log("USER", "Menu: stopService (a11y=$isAccessibilityMode)")
+            ContextLensAccessibilityService.suppressAutoWakeForCurrentApp()
+            stopSelf()
+        }
+        quickMenuStopLabel = stopTitle
 
         root.addView(pauseRow)
         root.addView(burstRow)
+        root.addView(autoScrollRow)
+        root.addView(calibrateRow)
         root.addView(recordRow)
         root.addView(replyRow)
+        root.addView(hairlineDivider())
         root.addView(stopRow)
 
         val mp = WindowManager.LayoutParams(
-            dp(232),
+            dp(236),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
@@ -903,51 +1092,174 @@ class TranslatorOverlayService : Service() {
         quickMenuParams = mp
     }
 
+    private fun refreshQuickMenuState() {
+        val str = com.contextlens.translator.ui.AppStrings.forCode(app.settingsStore.load().uiLanguage)
+        val inkPrimary = Color.rgb(35, 32, 28)
+        val inkMuted = Color.rgb(126, 118, 107)
+        val tileNeutral = Color.rgb(240, 234, 224)
+        val sageInk = Color.rgb(58, 99, 81)
+        val sageTile = Color.rgb(228, 238, 232)
+        val vermilionInk = Color.rgb(200, 75, 49)
+
+        if (isPaused) {
+            quickMenuPauseLabel?.text = str.menuResumeTranslate
+            quickMenuPauseIcon?.configure(EditorialMenuIconView.Glyph.PLAY, sageInk, sageTile)
+        } else {
+            quickMenuPauseLabel?.text = str.menuPauseTranslate
+            quickMenuPauseIcon?.configure(EditorialMenuIconView.Glyph.PAUSE, inkPrimary, tileNeutral)
+        }
+
+        if (isBurstCapturing) {
+            quickMenuBurstLabel?.text = str.menuFinishBurst
+            quickMenuBurstIcon?.configure(EditorialMenuIconView.Glyph.BURST, sageInk, sageTile)
+            quickMenuBurstTag?.text = if (burstCapturedCount > 0) "+$burstCapturedCount" else str.menuScanningTag
+            quickMenuBurstTag?.setTextColor(sageInk)
+            quickMenuBurstTag?.visibility = View.VISIBLE
+        } else {
+            quickMenuBurstLabel?.text = str.menuStartBurst
+            quickMenuBurstIcon?.configure(EditorialMenuIconView.Glyph.BURST, inkPrimary, tileNeutral)
+            quickMenuBurstTag?.visibility = View.GONE
+        }
+
+        if (isAutoScrollingBurst) {
+            quickMenuAutoScrollLabel?.text = "停止自動滑動"
+            quickMenuAutoScrollIcon?.configure(EditorialMenuIconView.Glyph.AUTO_SCROLL, sageInk, sageTile)
+            quickMenuAutoScrollTag?.text = "滑動中"
+            quickMenuAutoScrollTag?.setTextColor(sageInk)
+            quickMenuAutoScrollTag?.visibility = View.VISIBLE
+        } else {
+            quickMenuAutoScrollLabel?.text = "自動滑動收錄"
+            quickMenuAutoScrollIcon?.configure(EditorialMenuIconView.Glyph.AUTO_SCROLL, inkPrimary, tileNeutral)
+            quickMenuAutoScrollTag?.visibility = View.GONE
+        }
+
+        if (isAutoCalibratingPending) {
+            quickMenuCalibrateRow?.isEnabled = true
+            quickMenuCalibrateRow?.isClickable = true
+            quickMenuCalibrateRow?.alpha = 1.0f
+            quickMenuCalibrateLabel?.text = "停止校正搜尋"
+            quickMenuCalibrateLabel?.setTextColor(inkPrimary)
+            quickMenuCalibrateIcon?.configure(EditorialMenuIconView.Glyph.CALIBRATE, sageInk, sageTile)
+            quickMenuCalibrateTag?.text = "搜尋中"
+            quickMenuCalibrateTag?.setTextColor(sageInk)
+            quickMenuCalibrateTag?.visibility = View.VISIBLE
+        } else if (cachedPendingBadgeCount > 0) {
+            quickMenuCalibrateRow?.isEnabled = true
+            quickMenuCalibrateRow?.isClickable = true
+            quickMenuCalibrateRow?.alpha = 1.0f
+            quickMenuCalibrateLabel?.text = "自動校正未歸位"
+            quickMenuCalibrateLabel?.setTextColor(inkPrimary)
+            quickMenuCalibrateIcon?.configure(EditorialMenuIconView.Glyph.CALIBRATE, inkPrimary, tileNeutral)
+            quickMenuCalibrateTag?.text = "$cachedPendingBadgeCount"
+            quickMenuCalibrateTag?.setTextColor(vermilionInk)
+            quickMenuCalibrateTag?.visibility = View.VISIBLE
+        } else {
+            quickMenuCalibrateRow?.isEnabled = false
+            quickMenuCalibrateRow?.isClickable = false
+            quickMenuCalibrateRow?.alpha = 0.38f
+            quickMenuCalibrateLabel?.text = "自動校正未歸位"
+            quickMenuCalibrateLabel?.setTextColor(inkMuted)
+            quickMenuCalibrateIcon?.configure(EditorialMenuIconView.Glyph.CALIBRATE, inkMuted, tileNeutral)
+            quickMenuCalibrateTag?.visibility = View.GONE
+        }
+
+        quickMenuReplyLabel?.text = str.menuReplyHelper
+        quickMenuStopLabel?.text = str.menuStopService
+        refreshRecordMenuLabel()
+
+        quickMenuStatusLabel?.let { lbl ->
+            when {
+                isScreenRecording && isBurstCapturing -> {
+                    lbl.text = str.menuRecAndBurst
+                    lbl.setTextColor(vermilionInk)
+                }
+                isScreenRecording -> {
+                    lbl.text = "REC ${recordClock()}"
+                    lbl.setTextColor(vermilionInk)
+                }
+                isBurstCapturing -> {
+                    lbl.text = str.menuBurstActive
+                    lbl.setTextColor(sageInk)
+                }
+                isPaused -> {
+                    lbl.text = str.menuPaused
+                    lbl.setTextColor(inkMuted)
+                }
+                else -> {
+                    lbl.text = str.menuAutoTranslate
+                    lbl.setTextColor(inkMuted)
+                }
+            }
+        }
+    }
+
     private fun setQuickMenuVisible(show: Boolean) {
         quickMenuVisible = show
         val mv = quickMenuView ?: return
         val mp = quickMenuParams ?: return
         if (show) {
-            if (isPaused) {
-                quickMenuPauseLabel?.text = "開啟翻譯"
-                quickMenuPauseIcon?.text = "▶"
-                quickMenuPauseBadge?.colors = intArrayOf(Color.rgb(34, 197, 94), Color.rgb(21, 128, 61))
-            } else {
-                quickMenuPauseLabel?.text = "暫停翻譯"
-                quickMenuPauseIcon?.text = "⏸"
-                quickMenuPauseBadge?.colors = intArrayOf(Color.rgb(245, 158, 11), Color.rgb(217, 119, 6))
+            refreshQuickMenuState()
+            // Async refresh of pending count badge strictly for the active chatroom
+            serviceScope.launch(Dispatchers.IO) {
+                val a11y = ContextLensAccessibilityService.instance
+                val snap = if (isAccessibilityMode && a11y != null) {
+                    a11y.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul)
+                } else {
+                    null
+                }
+                val cnt = if (snap != null && snap.rejectReason.isEmpty()) {
+                    val sampleTexts = snap.bubbles.map { it.ocrText }
+                    runCatching { app.coordinator.countPendingForArtist(snap.rawHeaderTitle, sampleTexts) }.getOrDefault(0)
+                } else {
+                    0
+                }
+                cachedPendingBadgeCount = cnt
+                withContext(Dispatchers.Main) {
+                    if (quickMenuVisible) refreshQuickMenuState()
+                }
             }
-            quickMenuBurstLabel?.text = if (isBurstCapturing) "完成掃描並翻譯" else "極速純掃描"
-            refreshRecordMenuLabel()
 
             // Position right next to the floating orb (left or right side, vertically clamped)
             val bp = bubbleParams
-            val menuW = dp(232)
-            val estMenuH = dp(296)
+            val menuW = dp(236)
+            val estMenuH = dp(356)
             if (bp != null) {
                 val onLeft = bp.x + bp.width / 2 < screenW / 2
                 mp.x = if (onLeft) dp(14) else max(dp(14), screenW - menuW - dp(14))
                 mp.y = (bp.y - estMenuH / 3).coerceIn(dp(48), max(dp(48), screenH - estMenuH - dp(40)))
             }
             runCatching { windowManager.updateViewLayout(mv, mp) }
+            mv.alpha = 0f
+            mv.translationY = dp(6).toFloat()
             mv.visibility = View.VISIBLE
+            mv.animate().alpha(1f).translationY(0f).setDuration(150L).start()
+            updatePillAppearance()
         } else {
+            mv.animate().cancel()
             mv.visibility = View.GONE
             diffTracker.reset()
+            updatePillAppearance()
         }
     }
 
     private fun refreshRecordMenuLabel() {
+        val loaded = app.settingsStore.load()
+        val str = com.contextlens.translator.ui.AppStrings.forCode(loaded.uiLanguage)
+        val inkPrimary = Color.rgb(35, 32, 28)
+        val tileNeutral = Color.rgb(240, 234, 224)
+        val vermilionInk = Color.rgb(200, 75, 49)
+        val vermilionTile = Color.rgb(248, 231, 226)
         if (isScreenRecording) {
-            val modeTag = if (recordIncludeOverlays) "含翻譯" else "原畫面"
-            quickMenuRecordLabel?.text = "停止錄影 $modeTag ${recordClock()}"
-            quickMenuRecordIcon?.text = "■"
-            quickMenuRecordBadge?.colors = intArrayOf(Color.rgb(244, 63, 94), Color.rgb(153, 27, 27))
+            val modeTag = if (recordIncludeOverlays) str.menuRecOverlayTag else str.menuRecRawTag
+            quickMenuRecordLabel?.text = str.menuStopRec(modeTag)
+            quickMenuRecordIcon?.configure(EditorialMenuIconView.Glyph.STOP_RECORD, vermilionInk, vermilionTile)
+            quickMenuRecordTag?.text = recordClock()
+            quickMenuRecordTag?.setTextColor(vermilionInk)
+            quickMenuRecordTag?.visibility = View.VISIBLE
         } else {
-            val includeOv = app.settingsStore.load().recordIncludeOverlays
-            quickMenuRecordLabel?.text = if (includeOv) "錄影（含翻譯）" else "錄影（僅原畫面）"
-            quickMenuRecordIcon?.text = "●"
-            quickMenuRecordBadge?.colors = intArrayOf(Color.rgb(244, 63, 94), Color.rgb(190, 18, 60))
+            quickMenuRecordLabel?.text = str.menuStartRec(loaded.recordIncludeOverlays)
+            quickMenuRecordIcon?.configure(EditorialMenuIconView.Glyph.RECORD, inkPrimary, tileNeutral)
+            quickMenuRecordTag?.visibility = View.GONE
         }
     }
 
@@ -965,6 +1277,7 @@ class TranslatorOverlayService : Service() {
     private fun startScreenRecording(includeOverlays: Boolean = false) {
         if (mediaProjection == null || imageReader == null) {
             if (isAccessibilityMode) {
+                ContextLensAccessibilityService.setProjectionGrantInProgress(true)
                 val i = Intent(this, com.contextlens.translator.ProjectionGrantActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     putExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_AFTER_ACTION, com.contextlens.translator.ProjectionGrantActivity.ACTION_RECORD)
@@ -982,13 +1295,13 @@ class TranslatorOverlayService : Service() {
         val suffix = if (includeOverlays) "overlay" else "raw"
         val name = "ContextLens_${suffix}_$stamp.mp4"
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/ContextLens")
-            put(MediaStore.Video.Media.IS_PENDING, 1)
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, "video/mp4")
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ContextLens")
+            put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = runCatching {
-            contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
         }.getOrNull()
         if (uri == null) {
             Toast.makeText(this, "無法建立影片檔", Toast.LENGTH_SHORT).show()
@@ -1053,23 +1366,24 @@ class TranslatorOverlayService : Service() {
                 val frame = acquireLatestBitmap(forRecorder = true)
                 if (frame != null) {
                     try {
-                        val canvas = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                            runCatching { surface.lockHardwareCanvas() }.getOrNull()
-                        } else {
-                            null
-                        } ?: runCatching { surface.lockCanvas(null) }.getOrNull()
-                        if (canvas != null) {
-                            try {
-                                canvas.drawBitmap(frame, null, dst, paint)
-                                if (includeOverlays && screenW > 0 && screenH > 0) {
-                                    val sx = targetW.toFloat() / screenW
-                                    val sy = targetH.toFloat() / screenH
-                                    withContext(Dispatchers.Main.immediate) {
-                                        compositeOverlaysForVideo(canvas, sx, sy)
+                        synchronized(recordSurfaceLock) {
+                            if (!isScreenRecording || !surface.isValid) return@synchronized
+                            val canvas = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                runCatching { surface.lockHardwareCanvas() }.getOrNull()
+                            } else {
+                                null
+                            } ?: runCatching { surface.lockCanvas(null) }.getOrNull()
+                            if (canvas != null) {
+                                try {
+                                    canvas.drawBitmap(frame, null, dst, paint)
+                                    if (includeOverlays && screenW > 0 && screenH > 0) {
+                                        val sx = targetW.toFloat() / screenW
+                                        val sy = targetH.toFloat() / screenH
+                                        runCatching { compositeOverlaysForVideo(canvas, sx, sy) }
                                     }
+                                } finally {
+                                    runCatching { surface.unlockCanvasAndPost(canvas) }
                                 }
-                            } finally {
-                                runCatching { surface.unlockCanvasAndPost(canvas) }
                             }
                         }
                     } finally {
@@ -1122,17 +1436,20 @@ class TranslatorOverlayService : Service() {
         recordPfd = null
         val uri = recordUri
         recordUri = null
-        val saved = if (recorder != null) {
-            runCatching { recorder.stop() }.isSuccess
-        } else {
-            false
+        val saved = synchronized(recordSurfaceLock) {
+            val ok = if (recorder != null) {
+                runCatching { recorder.stop() }.isSuccess
+            } else {
+                false
+            }
+            runCatching { recorder?.reset() }
+            runCatching { recorder?.release() }
+            ok
         }
-        runCatching { recorder?.reset() }
-        runCatching { recorder?.release() }
         runCatching { pfd?.close() }
         if (uri != null) {
             if (saved) {
-                val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                 runCatching { contentResolver.update(uri, done, null, null) }
             } else {
                 runCatching { contentResolver.delete(uri, null, null) }
@@ -1144,16 +1461,19 @@ class TranslatorOverlayService : Service() {
             _state.update {
                 it.copy(
                     isScreenRecording = false,
-                    statusText = if (saved) "錄影已儲存到影片/ContextLens" else it.statusText,
+                    statusText = if (saved) "錄影已儲存到 Download/ContextLens" else it.statusText,
                 )
             }
         }
         if (announce) {
             Toast.makeText(
                 this,
-                if (saved) "錄影已儲存到「影片 / ContextLens」" else "錄影太短，未儲存",
+                if (saved) "錄影已儲存到「Download / ContextLens」" else "錄影太短，未儲存",
                 Toast.LENGTH_LONG,
             ).show()
+        }
+        if (isAccessibilityMode && !isCapturedContentVisible && !isBurstCapturing && bgTranslateTotal == 0) {
+            stopSelf()
         }
     }
 
@@ -1183,17 +1503,17 @@ class TranslatorOverlayService : Service() {
     private fun recordBitrate(w: Int, h: Int): Int =
         (w.toLong() * h * 20 * 14 / 100).toInt().coerceIn(2_000_000, 8_000_000)
 
-    /** Compact auto-dismissing confirmation toast shown above the input bar after 1-tap auto-copy. */
+    /** Compact auto-dismissing confirmation toast shown above the input bar after 1-tap reply translation. */
     private fun buildReplyToastBanner() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(10))
             background = GradientDrawable().apply {
-                setColor(Color.argb(242, 26, 24, 42))
+                setColor(Color.argb(246, 250, 247, 242))
                 cornerRadius = dp(16).toFloat()
-                setStroke(dp(1), Color.argb(140, 167, 139, 250))
+                setStroke(dp(1), Color.rgb(220, 212, 198))
             }
-            elevation = dp(10).toFloat()
+            elevation = dp(12).toFloat()
             visibility = View.GONE
             setOnClickListener {
                 hideReplyToast()
@@ -1207,31 +1527,56 @@ class TranslatorOverlayService : Service() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        topRow.addView(TextView(this).apply {
-            text = "✓ 已複製韓文回覆（點剪貼簿貼上）"
-            setTextColor(Color.rgb(196, 181, 253))
+        val titleView = TextView(this).apply {
+            text = "✓ 已填入自然韓文"
+            setTextColor(Color.rgb(58, 99, 81))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        topRow.addView(TextView(this).apply {
-            text = "修改 ›"
-            setTextColor(Color.rgb(160, 170, 190))
+        }
+        replyToastTitle = titleView
+        topRow.addView(titleView)
+
+        fun actionPill(label: String, bg: Int, fg: Int, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            setTextColor(fg)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-        })
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = GradientDrawable().apply {
+                setColor(bg)
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(6) }
+            setOnClickListener { onClick() }
+        }
+
+        val cycleBtn = actionPill("換語氣", Color.rgb(232, 240, 235), Color.rgb(42, 82, 65)) {
+            cycleAutoReplyTone()
+        }
+        val restoreBtn = actionPill("還原", Color.rgb(240, 234, 224), Color.rgb(92, 84, 74)) {
+            restoreAutoReplyDraft()
+        }
+        replyToastCycleBtn = cycleBtn
+        replyToastRestoreBtn = restoreBtn
+        topRow.addView(cycleBtn)
+        topRow.addView(restoreBtn)
         root.addView(topRow)
 
         val ko = TextView(this).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(35, 32, 28))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(2))
+            setPadding(0, dp(5), 0, dp(2))
         }
         root.addView(ko)
         replyToastKorean = ko
 
         val note = TextView(this).apply {
-            setTextColor(Color.rgb(168, 176, 196))
+            setTextColor(Color.rgb(122, 114, 102))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         }
         root.addView(note)
@@ -1253,15 +1598,20 @@ class TranslatorOverlayService : Service() {
         replyToastParams = tp
     }
 
-    private fun showAutoCopiedBanner(draft: String, best: ReplySuggestion, all: List<ReplySuggestion>) {
+    private fun showAutoCopiedBanner(
+        draft: String,
+        best: ReplySuggestion,
+        all: List<ReplySuggestion>,
+        replacedInPlace: Boolean = false,
+    ) {
         lastAutoReplyDraft = draft
         lastAutoReplySuggestions = all
+        lastAutoReplyIndex = 0
+        lastAutoReplyReplacedInPlace = replacedInPlace
+        updateAutoReplyBannerContent(best, replacedInPlace)
+
         val tv = replyToastView ?: return
         val tp = replyToastParams ?: return
-        replyToastKorean?.text = best.korean
-        replyToastNote?.text = best.note.ifBlank { "親切自然韓文" }
-        replyToastNote?.visibility = if (best.note.isBlank()) View.GONE else View.VISIBLE
-
         val sy = screenH.toFloat() / max(1, captureH)
         val inputTop = when {
             lastInputBarRect != null -> (lastInputBarRect!!.top * sy).roundToInt()
@@ -1269,13 +1619,55 @@ class TranslatorOverlayService : Service() {
             else -> (screenH * 0.52f).roundToInt()
         }
         tp.width = max(dp(240), screenW - dp(32))
-        tp.y = (inputTop - dp(104)).coerceIn(dp(44), max(dp(44), screenH - dp(160)))
+        tp.y = (inputTop - dp(108)).coerceIn(dp(44), max(dp(44), screenH - dp(160)))
         runCatching { windowManager.updateViewLayout(tv, tp) }
         tv.visibility = View.VISIBLE
 
+        scheduleReplyToastDismiss(6000L)
+    }
+
+    private fun updateAutoReplyBannerContent(item: ReplySuggestion, replacedInPlace: Boolean) {
+        val toneLabel = item.label.ifBlank { "自然韓文" }
+        replyToastTitle?.text = if (replacedInPlace) {
+            "✓ 已直接填入輸入框 · $toneLabel"
+        } else {
+            "✓ 已複製韓文回覆 · $toneLabel"
+        }
+        replyToastKorean?.text = item.korean
+        replyToastNote?.text = item.note
+        replyToastNote?.visibility = if (item.note.isBlank()) View.GONE else View.VISIBLE
+        replyToastCycleBtn?.visibility = if (lastAutoReplySuggestions.size > 1) View.VISIBLE else View.GONE
+        replyToastRestoreBtn?.visibility = if (replacedInPlace && lastAutoReplyDraft.isNotBlank()) View.VISIBLE else View.GONE
+    }
+
+    private fun cycleAutoReplyTone() {
+        val all = lastAutoReplySuggestions
+        if (all.size <= 1) return
+        lastAutoReplyIndex = (lastAutoReplyIndex + 1) % all.size
+        val next = all[lastAutoReplyIndex]
+        val replaced = isAccessibilityMode &&
+            (ContextLensAccessibilityService.instance?.replaceActiveInputText(next.korean) == true)
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("ContextLens reply", next.korean))
+        lastAutoReplyReplacedInPlace = replaced
+        updateAutoReplyBannerContent(next, replaced)
+        scheduleReplyToastDismiss(6000L)
+    }
+
+    private fun restoreAutoReplyDraft() {
+        if (lastAutoReplyDraft.isBlank()) return
+        val ok = isAccessibilityMode &&
+            (ContextLensAccessibilityService.instance?.replaceActiveInputText(lastAutoReplyDraft) == true)
+        if (ok) {
+            Toast.makeText(this, "已還原原本輸入的文字", Toast.LENGTH_SHORT).show()
+            hideReplyToast()
+        }
+    }
+
+    private fun scheduleReplyToastDismiss(delayMs: Long) {
         replyToastDismissJob?.cancel()
         replyToastDismissJob = serviceScope.launch {
-            delay(4500L)
+            delay(delayMs)
             hideReplyToast()
         }
     }
@@ -1753,7 +2145,7 @@ class TranslatorOverlayService : Service() {
                 layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
             })
             val copyBtn = TextView(this).apply {
-                text = "複製"
+                text = if (isAccessibilityMode) "填入" else "複製"
                 setTextColor(Color.WHITE)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -1766,10 +2158,16 @@ class TranslatorOverlayService : Service() {
             copyBtn.setOnClickListener {
                 val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("ContextLens reply", item.korean))
-                copyBtn.text = "已複製 ✓"
                 setReplyCardFocusable(false)
-                Toast.makeText(this, "已複製，點鍵盤剪貼簿即可貼上", Toast.LENGTH_SHORT).show()
-                mainHandler.postDelayed({ copyBtn.text = "複製" }, 1400L)
+                val replaced = isAccessibilityMode &&
+                    (ContextLensAccessibilityService.instance?.replaceActiveInputText(item.korean) == true)
+                copyBtn.text = if (replaced) "已填入 ✓" else "已複製 ✓"
+                Toast.makeText(
+                    this,
+                    if (replaced) "已直接填入輸入框（同時已複製備份）" else "已複製，點鍵盤剪貼簿即可貼上",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                mainHandler.postDelayed({ copyBtn.text = if (isAccessibilityMode) "填入" else "複製" }, 1400L)
             }
             topRow.addView(copyBtn)
             card.addView(topRow)
@@ -1975,6 +2373,11 @@ class TranslatorOverlayService : Service() {
             return
         }
 
+        if (isAccessibilityMode) {
+            setQuickMenuVisible(true)
+            return
+        }
+
         // Quick live keyboard check in case user opened the keyboard right before tapping the pill
         serviceScope.launch {
             val frame = acquireLatestBitmap()
@@ -2006,57 +2409,69 @@ class TranslatorOverlayService : Service() {
             val wasPillVisible = bubbleView?.visibility == View.VISIBLE
             var ownedFrame: Bitmap? = preCapturedFrame
             try {
-                if (ownedFrame == null) {
-                    if (wasCardVisible) replyCardView?.visibility = View.INVISIBLE
-                    if (wasPillVisible) bubbleView?.visibility = View.INVISIBLE
-                    drainImageReader()
-                    delay(44L)
-                    for (attempt in 0 until 4) {
-                        ownedFrame = acquireLatestBitmap()
-                        if (ownedFrame != null) break
-                        delay(26L)
+                val draft = if (isAccessibilityMode) {
+                    // Zero-screenshot, zero-OCR A1 draft read directly from the chatroom's EditText
+                    // across active/interactive application windows (~1ms).
+                    val a11y = ContextLensAccessibilityService.instance
+                    a11y?.readActiveInputText().orEmpty().ifBlank {
+                        a11y?.extractCurrentChatScreen(screenW, screenH, requireHangul = false)
+                            ?.inputDraftText
+                            .orEmpty()
                     }
-                    if (wasPillVisible) bubbleView?.visibility = View.VISIBLE
-                }
+                } else {
+                    if (ownedFrame == null) {
+                        if (wasCardVisible) replyCardView?.visibility = View.INVISIBLE
+                        if (wasPillVisible) bubbleView?.visibility = View.INVISIBLE
+                        drainImageReader()
+                        delay(44L)
+                        for (attempt in 0 until 4) {
+                            ownedFrame = acquireLatestBitmap()
+                            if (ownedFrame != null) break
+                            delay(26L)
+                        }
+                        if (wasPillVisible) bubbleView?.visibility = View.VISIBLE
+                    }
 
-                val hintY = osHintKbTopCaptureY()
-                val draft = withContext(Dispatchers.Default) {
-                    val f = ownedFrame
-                    if (f != null) {
-                        val kb = BubbleDetector.detectKeyboard(f, hintY)
-                        val rect = kb.inputBarRect ?: preRect ?: lastInputBarRect
-                        if (kb.isOpen) {
-                            withContext(Dispatchers.Main.immediate) { handleKeyboardDetected(kb) }
-                        }
-                        if (rect != null) {
-                            withContext(Dispatchers.Main.immediate) { updateInputBarCrop(f, rect) }
-                            ocrEngine.readInputDraft(f, rect)
+                    val hintY = osHintKbTopCaptureY()
+                    withContext(Dispatchers.Default) {
+                        val f = ownedFrame
+                        if (f != null) {
+                            val kb = BubbleDetector.detectKeyboard(f, hintY)
+                            val rect = kb.inputBarRect ?: preRect ?: lastInputBarRect
+                            if (kb.isOpen) {
+                                withContext(Dispatchers.Main.immediate) { handleKeyboardDetected(kb) }
+                            }
+                            if (rect != null) {
+                                withContext(Dispatchers.Main.immediate) { updateInputBarCrop(f, rect) }
+                                ocrEngine.readInputDraft(f, rect)
+                            } else {
+                                ""
+                            }
                         } else {
-                            ""
-                        }
-                    } else {
-                        val cached = lastInputBarCrop
-                        if (cached != null && !cached.isRecycled) {
-                            ocrEngine.readInputDraft(cached, BoxRect(0, 0, cached.width, cached.height))
-                        } else {
-                            ""
+                            val cached = lastInputBarCrop
+                            if (cached != null && !cached.isRecycled) {
+                                ocrEngine.readInputDraft(cached, BoxRect(0, 0, cached.width, cached.height))
+                            } else {
+                                ""
+                            }
                         }
                     }
                 }
                 ownedFrame?.recycle()
                 ownedFrame = null
 
+                com.contextlens.translator.data.DiagnosticLog.log("REPLY", "readDraft len=${draft.length} a11y=$isAccessibilityMode")
                 if (draft.isBlank()) {
-                    // Couldn't read input box: open editable card so user can type directly
-                    replyDraftInput?.setText("")
-                    replyListContainer?.removeAllViews()
-                    replyStatusView?.text = "未能從輸入框讀到文字，請直接輸入後點「翻譯」（會自動複製）。"
-                    setReplyCardVisible(true)
+                    Toast.makeText(
+                        this@TranslatorOverlayService,
+                        "輸入框目前沒有文字，請先在聊天室輸入後再點韓文回覆助手",
+                        Toast.LENGTH_SHORT,
+                    ).show()
                     return@launch
                 }
 
-                // 1-tap auto-copy mode: translate directly to the best friendly Korean & copy immediately!
-                runReplyTranslationLocked(draft, autoCopyAndToast = !wasCardVisible)
+                // 1-tap auto-copy & auto-fill mode: translate directly to natural Korean, copy & fill input bar!
+                runReplyTranslationLocked(draft, autoCopyAndToast = true)
             } catch (e: DeepSeekApiException) {
                 Toast.makeText(this@TranslatorOverlayService, e.message ?: "DeepSeek 錯誤", Toast.LENGTH_LONG).show()
                 if (replyCardVisible) replyStatusView?.text = e.message ?: "DeepSeek 錯誤"
@@ -2107,13 +2522,21 @@ class TranslatorOverlayService : Service() {
             app.coordinator.translateUserReply(draft, settings, extraContext = extraCtx)
         }
         val best = result.suggestions.firstOrNull()
+        var replacedInPlace = false
         if (best != null) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("ContextLens reply", best.korean))
+            if (isAccessibilityMode && autoCopyAndToast) {
+                replacedInPlace = ContextLensAccessibilityService.instance?.replaceActiveInputText(best.korean) == true
+            }
             vibrateShort()
         }
         if (autoCopyAndToast && best != null) {
-            showAutoCopiedBanner(draft, best, result.suggestions)
+            if (replacedInPlace) {
+                Toast.makeText(this, "✓ 已翻譯並自動填入輸入框（已同步複製）", Toast.LENGTH_SHORT).show()
+            } else {
+                showAutoCopiedBanner(draft, best, result.suggestions, replacedInPlace = false)
+            }
         } else {
             replyDraftInput?.setText(draft)
             replyDraftInput?.setSelection(draft.length)
@@ -2127,7 +2550,11 @@ class TranslatorOverlayService : Service() {
             it.copy(
                 lastLatencyMs = result.latencyMs,
                 apiCalls = it.apiCalls + 1,
-                statusText = if (best != null) "已自動複製親切韓文（${result.latencyMs}ms）" else "未能產生韓文回覆",
+                statusText = when {
+                    best != null && replacedInPlace -> "已直接填入自然韓文（${result.latencyMs}ms）"
+                    best != null -> "已自動複製親切韓文（${result.latencyMs}ms）"
+                    else -> "未能產生韓文回覆"
+                },
             )
         }
     }
@@ -2193,9 +2620,15 @@ class TranslatorOverlayService : Service() {
     private fun applySettings() {
         preventAccidentalDismiss = app.settingsStore.load().preventAccidentalDismiss
         autoLoopJob?.cancel()
+        stopAccessibilityPrefetcher()
         autoPendingScan = false
         diffTracker.reset()
         if (isPaused || isBurstCapturing) return
+        if (isAccessibilityMode) {
+            val sig = Channel<Int>(Channel.CONFLATED)
+            a11yPrefetchSignal = sig
+            a11yPrefetchJob = serviceScope.launch { runAccessibilityScrollPrefetcher(sig) }
+        }
         autoLoopJob = serviceScope.launch {
             if (lastPlaced.isEmpty() && !overlayHiddenByUser && !isKeyboardOpen && !replyCardVisible && !isBurstCapturing) {
                 delay(if (isAccessibilityMode) 60L else 300L)
@@ -2204,6 +2637,82 @@ class TranslatorOverlayService : Service() {
                 }
             }
             runAutoWatchLoop()
+        }
+    }
+
+    private fun stopAccessibilityPrefetcher() {
+        a11yPrefetchJob?.cancel()
+        a11yPrefetchJob = null
+        a11yPrefetchSignal?.close()
+        a11yPrefetchSignal = null
+    }
+
+    /**
+     * Parallel background scroll prefetcher for normal A1 mode:
+     * While the user is scrolling, reads the Accessibility tree at ~140ms cadence without touching
+     * overlay pills. Always records timeline & date dividers; when scrolling at reading speed
+     * (not a rapid fling), pre-translates uncached bubbles into Room cache so stopping 200ms later
+     * displays translations immediately.
+     */
+    private suspend fun runAccessibilityScrollPrefetcher(signal: Channel<Int>) {
+        var lastPrefetchSig = ""
+        val recentMoves = ArrayDeque<Pair<Long, Int>>()
+        for (absDy in signal) {
+            if (!serviceScope.isActive || !isAccessibilityMode || isPaused || isBurstCapturing) continue
+            if (!isCapturedContentVisible || isKeyboardOpen || overlayHiddenByUser) continue
+
+            val now = System.currentTimeMillis()
+            recentMoves.addLast(now to absDy)
+            while (recentMoves.isNotEmpty() && now - recentMoves.first().first > 300L) {
+                recentMoves.removeFirst()
+            }
+            val dyPer300ms = recentMoves.sumOf { it.second }
+            val isSlowScroll = dyPer300ms <= (screenH * 0.75f).toInt()
+
+            val a11y = ContextLensAccessibilityService.instance ?: continue
+            val settings = app.settingsStore.load()
+            val snap = a11y.extractCurrentChatScreen(screenW, screenH, settings.requireHangul) ?: continue
+            if (snap.rejectReason.isNotEmpty() || (snap.bubbles.isEmpty() && snap.dateDividers.isEmpty())) continue
+            if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(snap.rawHeaderTitle).isEmpty()) continue
+
+            val sig = buildString {
+                append(snap.rawHeaderTitle).append('|')
+                snap.dateDividers.forEach { (cy, iso) -> append(iso).append('@').append(cy / 24).append(',') }
+                snap.bubbles.forEach { append(it.ocrText).append(';') }
+            }
+            if (sig == lastPrefetchSig) continue
+            lastPrefetchSig = sig
+
+            // Always ingest timeline frames immediately (zero network cost) so fast flings never
+            // skip the overlap frame between verified history and new messages. When scrolling at
+            // reading speed and a network permit is free, also pre-translate into Room cache.
+            serviceScope.launch(Dispatchers.IO) {
+                if (isSlowScroll && a11yPrefetchSemaphore.tryAcquire()) {
+                    try {
+                        app.coordinator.prefetchScreen(
+                            bubbles = snap.bubbles,
+                            settings = settings,
+                            rawArtistTitle = snap.rawHeaderTitle,
+                            dateDividers = snap.dateDividers,
+                            allowTranslate = true,
+                            isAtChatBottom = snap.isAtChatBottom,
+                        )
+                    } finally {
+                        a11yPrefetchSemaphore.release()
+                    }
+                } else {
+                    app.coordinator.prefetchScreen(
+                        bubbles = snap.bubbles,
+                        settings = settings,
+                        rawArtistTitle = snap.rawHeaderTitle,
+                        dateDividers = snap.dateDividers,
+                        allowTranslate = false,
+                        isAtChatBottom = snap.isAtChatBottom,
+                    )
+                }
+            }
+
+            delay(65L)
         }
     }
 
@@ -2221,13 +2730,464 @@ class TranslatorOverlayService : Service() {
         }
     }
 
+    private fun stopAutoScrollBurst() {
+        isAutoScrollingBurst = false
+        autoScrollBurstJob?.cancel()
+        autoScrollBurstJob = null
+    }
+
+    private fun stopAutoCalibratePending() {
+        isAutoCalibratingPending = false
+        autoCalibrateJob?.cancel()
+        autoCalibrateJob = null
+    }
+
+    private fun buildTopSignature(snap: AccessibilityScreenSnapshot): String {
+        val bubblePart = snap.bubbles.joinToString("|") { it.ocrText }
+        val divPart = snap.dateDividers.joinToString(",") { it.second }
+        return if (bubblePart.isNotEmpty() || divPart.isNotEmpty()) {
+            "$bubblePart#$divPart"
+        } else {
+            snap.rawTextSample
+        }
+    }
+
+    /**
+     * Phase 1 helper shared by Auto-Scroll and Auto-Calibrate: scrolls DOWN to the very bottom
+     * of the chatroom first so the newest messages are anchored before sweeping upward to the top.
+     *
+     * Returns `true` if the bottom was reached cleanly, or `false` if aborted (left/switched
+     * chatroom, gesture permission denied, or job cancelled).
+     */
+    private suspend fun scrollToChatBottomFirst(
+        logTag: String,
+        expectedHeaderKey: String = "",
+        isStillActive: () -> Boolean,
+        onStopNeeded: (String) -> Unit,
+    ): Boolean {
+        var lastSig = ""
+        var unchangedStreak = 0
+        var nonChatStreak = 0
+        var downSwipes = 0
+        val maxDownSwipes = 60
+
+        isPhase1ScrollingToBottom = true
+        try {
+            while (serviceScope.isActive && isBurstCapturing && isStillActive() && !isPaused && isCapturedContentVisible) {
+                if (quickMenuVisible) {
+                    delay(220L)
+                    continue
+                }
+                val a11y = ContextLensAccessibilityService.instance ?: return false
+                val snap = a11y.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul)
+                if (snap == null || snap.packageName == "com.android.systemui" || snap.rejectReason.startsWith("non_chatroom_header")) {
+                    com.contextlens.translator.data.DiagnosticLog.log(logTag, "Phase1(to-bottom) left chatroom (${snap?.rejectReason ?: "null"}) -> stopping")
+                    onStopNeeded("已離開聊天室，自動停止")
+                    return false
+                }
+                if (snap.rejectReason.startsWith("torn_frame_")) {
+                    delay(120L)
+                    continue
+                }
+                if (snap.rejectReason.isNotEmpty()) {
+                    nonChatStreak++
+                    if (nonChatStreak >= 2) {
+                        com.contextlens.translator.data.DiagnosticLog.log(logTag, "Phase1(to-bottom) non-chatroom (${snap.rejectReason}) -> stopping")
+                        onStopNeeded("已離開聊天室，自動停止")
+                        return false
+                    }
+                    delay(240L)
+                    continue
+                }
+                nonChatStreak = 0
+                if (expectedHeaderKey.isNotBlank()) {
+                    val curKey = com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(snap.rawHeaderTitle)
+                    if (curKey.isNotBlank() && !com.contextlens.translator.nlp.ArtistNormalizer.isMatch(expectedHeaderKey, curKey)) {
+                        com.contextlens.translator.data.DiagnosticLog.log(logTag, "Phase1(to-bottom) switched chatroom ($expectedHeaderKey -> $curKey) -> stopping")
+                        onStopNeeded("已切換聊天室，自動停止")
+                        return false
+                    }
+                }
+
+                val sig = buildTopSignature(snap)
+                if (snap.isAtChatBottom) {
+                    com.contextlens.translator.data.DiagnosticLog.log(logTag, "Phase1 reached chat bottom (isAtChatBottom=true) after $downSwipes down-swipes")
+                    delay(260L)
+                    app.coordinator.resetScrollAnchor()
+                    return true
+                }
+                if (sig.isNotEmpty() && sig == lastSig) {
+                    unchangedStreak++
+                    if (unchangedStreak >= 2) {
+                        com.contextlens.translator.data.DiagnosticLog.log(logTag, "Phase1 reached chat bottom (unchanged x2) after $downSwipes down-swipes")
+                        delay(260L)
+                        app.coordinator.resetScrollAnchor()
+                        return true
+                    }
+                } else {
+                    lastSig = sig
+                    unchangedStreak = 0
+                }
+
+                if (downSwipes >= maxDownSwipes) {
+                    com.contextlens.translator.data.DiagnosticLog.log(logTag, "Phase1 hit maxDownSwipes=$maxDownSwipes -> proceeding upward")
+                    delay(260L)
+                    app.coordinator.resetScrollAnchor()
+                    return true
+                }
+
+                val dispatched = a11y.performFastScrollDown(screenW, screenH)
+                if (!dispatched) {
+                    Toast.makeText(
+                        this@TranslatorOverlayService,
+                        "手勢權限尚未生效：請至「設定 → 無障礙」把 ContextLens 關閉再開一次",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return false
+                }
+                downSwipes++
+                delay(300L)
+            }
+            return false
+        } finally {
+            isPhase1ScrollingToBottom = false
+        }
+    }
+
+    /**
+     * Automatically scrolls to the bottom first, then sweeps upward in burst-ingest mode to locate
+     * the missing overlap/date-divider anchor for any uncalibrated (pending) messages in the
+     * current chatroom, stopping as soon as pendingCount reaches 0 or the top of the chatroom is reached.
+     */
+    private fun startAutoCalibratePending() {
+        if (!isAccessibilityMode || ContextLensAccessibilityService.instance == null) {
+            Toast.makeText(this, "自動校正需要開啟無障礙直讀模式", Toast.LENGTH_SHORT).show()
+            return
+        }
+        stopAutoScrollBurst()
+        stopAutoCalibratePending()
+
+        // Launch a short pre-check coroutine first; ONLY assign `autoCalibrateJob` AFTER
+        // `startBurstCapture()` finishes (because `startBurstCapture()` calls `abortBurstPipeline()`,
+        // which would otherwise cancel `autoCalibrateJob` itself before a single swipe runs!).
+        serviceScope.launch {
+            val a11yInit = ContextLensAccessibilityService.instance ?: return@launch
+            val initSnap = a11yInit.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul)
+            if (initSnap == null || initSnap.rejectReason.isNotEmpty()) {
+                cachedPendingBadgeCount = 0
+                Toast.makeText(this@TranslatorOverlayService, "請先進入聊天室再使用自動校正", Toast.LENGTH_SHORT).show()
+                updatePillAppearance()
+                return@launch
+            }
+            val headerTitle = initSnap.rawHeaderTitle
+            val initSamples = initSnap.bubbles.map { it.ocrText }
+            val targetSession = withContext(Dispatchers.IO) {
+                app.coordinator.findSessionForChatroom(headerTitle, initSamples)
+            }
+            val pendingBefore = if (targetSession != null) {
+                withContext(Dispatchers.IO) { app.coordinator.countPendingForSession(targetSession.id) }
+            } else {
+                0
+            }
+            cachedPendingBadgeCount = pendingBefore
+            if (targetSession == null || pendingBefore <= 0) {
+                Toast.makeText(this@TranslatorOverlayService, "目前聊天室沒有未校正訊息 ✓", Toast.LENGTH_SHORT).show()
+                updatePillAppearance()
+                return@launch
+            }
+
+            if (!isBurstCapturing) {
+                startBurstCapture(pauseForPhase1 = true)
+            } else {
+                isPhase1ScrollingToBottom = true
+            }
+            stopAutoCalibratePending()
+            isAutoCalibratingPending = true
+            updatePillAppearance()
+            Toast.makeText(
+                this@TranslatorOverlayService,
+                "自動校正：先滑到最底端，再往上校正（${targetSession.effectiveName} · 待校正 $pendingBefore 則）",
+                Toast.LENGTH_SHORT,
+            ).show()
+
+            autoCalibrateJob = serviceScope.launch {
+                delay(260L)
+                val expectedHeaderKey = com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(headerTitle)
+                val reachedBottom = scrollToChatBottomFirst(
+                    logTag = "AUTO_CALIBRATE",
+                    expectedHeaderKey = expectedHeaderKey,
+                    isStillActive = { isAutoCalibratingPending },
+                    onStopNeeded = { msg ->
+                        Toast.makeText(this@TranslatorOverlayService, msg, Toast.LENGTH_SHORT).show()
+                        stopBurstCaptureAndTranslate()
+                    },
+                )
+                if (!reachedBottom) {
+                    stopAutoCalibratePending()
+                    updatePillAppearance()
+                    return@launch
+                }
+
+                var lastTopSig = ""
+                var unchangedStreak = 0
+                var nonChatStreak = 0
+                var swipesDone = 0
+                val maxSwipes = 120
+
+                while (serviceScope.isActive && isBurstCapturing && isAutoCalibratingPending && !isPaused && isCapturedContentVisible) {
+                    // Never dispatch synthetic gestures while the user has the Quick Menu open
+                    // (otherwise the synthetic swipe fires ACTION_OUTSIDE and closes the menu!).
+                    if (quickMenuVisible) {
+                        delay(220L)
+                        continue
+                    }
+
+                    val remaining = withContext(Dispatchers.IO) {
+                        app.coordinator.countPendingForSession(targetSession.id)
+                    }
+                    cachedPendingBadgeCount = remaining
+                    if (remaining == 0) {
+                        com.contextlens.translator.data.DiagnosticLog.log(
+                            "AUTO_CALIBRATE",
+                            "Calibrated all $pendingBefore pending messages for session=${targetSession.id} after $swipesDone swipes"
+                        )
+                        Toast.makeText(
+                            this@TranslatorOverlayService,
+                            "✓ 已自動校正全部 $pendingBefore 則未歸位訊息！",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        stopBurstCaptureAndTranslate()
+                        return@launch
+                    }
+
+                    if (swipesDone >= maxSwipes) {
+                        val fixed = (pendingBefore - remaining).coerceAtLeast(0)
+                        val msg = if (fixed > 0) {
+                            "已達上限，完成校正 $fixed 則（尚餘 $remaining 則未找到日期錨點）"
+                        } else {
+                            "已滑動 $maxSwipes 次，尚未找到可銜接的日期分隔線（尚餘 $remaining 則）"
+                        }
+                        Toast.makeText(this@TranslatorOverlayService, msg, Toast.LENGTH_LONG).show()
+                        stopBurstCaptureAndTranslate()
+                        return@launch
+                    }
+
+                    val a11y = ContextLensAccessibilityService.instance ?: break
+                    val snap = a11y.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul)
+                    if (snap == null || snap.packageName == "com.android.systemui" || snap.rejectReason.startsWith("non_chatroom_header")) {
+                        com.contextlens.translator.data.DiagnosticLog.log("AUTO_CALIBRATE", "Left chatroom (${snap?.rejectReason ?: "null"}) -> stopping")
+                        Toast.makeText(this@TranslatorOverlayService, "已離開聊天室，自動停止校正搜尋", Toast.LENGTH_SHORT).show()
+                        stopBurstCaptureAndTranslate()
+                        return@launch
+                    }
+                    if (snap.rejectReason.startsWith("torn_frame_")) {
+                        delay(120L)
+                        continue
+                    }
+                    if (snap.rejectReason.isNotEmpty()) {
+                        nonChatStreak++
+                        if (nonChatStreak >= 2) {
+                            com.contextlens.translator.data.DiagnosticLog.log("AUTO_CALIBRATE", "Non-chatroom screen (${snap.rejectReason}) -> stopping")
+                            Toast.makeText(this@TranslatorOverlayService, "已離開聊天室，自動停止校正搜尋", Toast.LENGTH_SHORT).show()
+                            stopBurstCaptureAndTranslate()
+                            return@launch
+                        }
+                        delay(250L)
+                        continue
+                    }
+                    nonChatStreak = 0
+                    val curKey = com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(snap.rawHeaderTitle)
+                    if (expectedHeaderKey.isNotBlank() && curKey.isNotBlank() && !com.contextlens.translator.nlp.ArtistNormalizer.isMatch(expectedHeaderKey, curKey)) {
+                        com.contextlens.translator.data.DiagnosticLog.log("AUTO_CALIBRATE", "Switched chatroom ($expectedHeaderKey -> $curKey) -> stopping")
+                        Toast.makeText(this@TranslatorOverlayService, "已切換聊天室，自動停止校正搜尋", Toast.LENGTH_SHORT).show()
+                        stopBurstCaptureAndTranslate()
+                        return@launch
+                    }
+
+                    val sig = buildTopSignature(snap)
+                    if (sig.isNotEmpty() && sig == lastTopSig) {
+                        unchangedStreak++
+                        if (unchangedStreak >= 2) {
+                            val fixed = (pendingBefore - remaining).coerceAtLeast(0)
+                            val msg = if (fixed > 0) {
+                                "已滑到頂端，完成校正 $fixed 則（尚餘 $remaining 則）"
+                            } else {
+                                "已滑到聊天室最頂端，未找到可銜接的日期錨點（尚餘 $remaining 則）"
+                            }
+                            com.contextlens.translator.data.DiagnosticLog.log("AUTO_CALIBRATE", "Reached top: fixed=$fixed remaining=$remaining")
+                            Toast.makeText(this@TranslatorOverlayService, msg, Toast.LENGTH_LONG).show()
+                            stopBurstCaptureAndTranslate()
+                            return@launch
+                        }
+                    } else {
+                        lastTopSig = sig
+                        unchangedStreak = 0
+                    }
+
+                    if (snap.bubbles.isNotEmpty() || snap.dateDividers.isNotEmpty()) {
+                        if (a11yBurstSnapshotChannel?.trySend(snap to System.currentTimeMillis())?.isSuccess == true) {
+                            burstQueuedCount.incrementAndGet()
+                        }
+                    }
+
+                    val dispatched = a11y.performSmoothScrollUp(screenW, screenH)
+                    if (!dispatched) {
+                        stopAutoCalibratePending()
+                        updatePillAppearance()
+                        Toast.makeText(
+                            this@TranslatorOverlayService,
+                            "手勢權限尚未生效：請至「設定 → 無障礙」把 ContextLens 關閉再開一次",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        return@launch
+                    }
+                    swipesDone++
+                    // 240ms drag + 115ms VelocityTracker-clearing hold + 75ms static settle
+                    delay(430L)
+                }
+                stopAutoCalibratePending()
+                updatePillAppearance()
+            }
+        }
+    }
+
+    private fun startAutoScrollBurstCapture() {
+        val a11ySvc = ContextLensAccessibilityService.instance
+        if (a11ySvc == null) {
+            Toast.makeText(this, "自動滑動收錄需要開啟無障礙直讀模式", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!isAccessibilityMode) {
+            isAccessibilityMode = true
+            registerAccessibilityHooks()
+            _state.update { it.copy(isAccessibilityMode = true) }
+        }
+        stopAutoCalibratePending()
+        if (!isBurstCapturing) {
+            startBurstCapture(pauseForPhase1 = true)
+        } else {
+            isPhase1ScrollingToBottom = true
+        }
+        stopAutoScrollBurst()
+        isAutoScrollingBurst = true
+        burstSyncedAlerted = false
+        burstSawUnseenZone = false
+        updatePillAppearance()
+        Toast.makeText(
+            this,
+            "自動滑動：先滑到最底端，再一路滑到最頂端收錄（點懸浮球可停止）",
+            Toast.LENGTH_SHORT,
+        ).show()
+
+        autoScrollBurstJob = serviceScope.launch {
+            delay(260L)
+            val reachedBottom = scrollToChatBottomFirst(
+                logTag = "AUTO_SCROLL",
+                isStillActive = { isAutoScrollingBurst },
+                onStopNeeded = { msg ->
+                    Toast.makeText(this@TranslatorOverlayService, msg, Toast.LENGTH_SHORT).show()
+                    stopBurstCaptureAndTranslate()
+                },
+            )
+            if (!reachedBottom) {
+                stopAutoScrollBurst()
+                updatePillAppearance()
+                return@launch
+            }
+
+            var lastTopSig = ""
+            var unchangedStreak = 0
+            var nonChatStreak = 0
+            var swipesDone = 0
+            while (serviceScope.isActive && isBurstCapturing && isAutoScrollingBurst && !isPaused && isCapturedContentVisible) {
+                // Never dispatch synthetic gestures while the user has the Quick Menu open
+                if (quickMenuVisible) {
+                    delay(220L)
+                    continue
+                }
+                val a11y = ContextLensAccessibilityService.instance ?: break
+                val snap = a11y.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul)
+                if (snap == null || snap.packageName == "com.android.systemui" || snap.rejectReason.startsWith("non_chatroom_header")) {
+                    com.contextlens.translator.data.DiagnosticLog.log("AUTO_SCROLL", "Left chatroom (${snap?.rejectReason ?: "null"}) -> auto-stopping")
+                    Toast.makeText(this@TranslatorOverlayService, "已離開聊天室，自動停止滑動收錄", Toast.LENGTH_SHORT).show()
+                    stopBurstCaptureAndTranslate()
+                    return@launch
+                }
+                if (snap.rejectReason.startsWith("torn_frame_")) {
+                    delay(120L)
+                    continue
+                }
+                if (snap.rejectReason.isNotEmpty()) {
+                    nonChatStreak++
+                    if (nonChatStreak >= 2) {
+                        com.contextlens.translator.data.DiagnosticLog.log("AUTO_SCROLL", "Non-chatroom screen (${snap.rejectReason}) -> auto-stopping")
+                        Toast.makeText(this@TranslatorOverlayService, "已離開聊天室，自動停止滑動收錄", Toast.LENGTH_SHORT).show()
+                        stopBurstCaptureAndTranslate()
+                        return@launch
+                    }
+                    delay(250L)
+                    continue
+                }
+                nonChatStreak = 0
+
+                val sig = buildTopSignature(snap)
+                if (sig.isNotEmpty() && sig == lastTopSig) {
+                    unchangedStreak++
+                    if (unchangedStreak >= 2) {
+                        com.contextlens.translator.data.DiagnosticLog.log("AUTO_SCROLL", "Reached top of chatroom -> auto-stopping")
+                        Toast.makeText(this@TranslatorOverlayService, "已滑到聊天室最頂端，自動停止並開始翻譯", Toast.LENGTH_LONG).show()
+                        stopBurstCaptureAndTranslate()
+                        return@launch
+                    }
+                } else {
+                    lastTopSig = sig
+                    unchangedStreak = 0
+                }
+
+                if (snap.bubbles.isNotEmpty() || snap.dateDividers.isNotEmpty()) {
+                    if (a11yBurstSnapshotChannel?.trySend(snap to System.currentTimeMillis())?.isSuccess == true) {
+                        burstQueuedCount.incrementAndGet()
+                    }
+                }
+
+                val dispatched = a11y.performSmoothScrollUp(screenW, screenH)
+                if (!dispatched) {
+                    stopAutoScrollBurst()
+                    updatePillAppearance()
+                    Toast.makeText(
+                        this@TranslatorOverlayService,
+                        "手勢權限尚未生效：請至「設定 → 無障礙」把 ContextLens 關閉再開一次",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+                swipesDone++
+                // Controlled zero-fling drag: 240ms drag + 115ms VelocityTracker-clearing hold + 75ms static settle
+                delay(430L)
+            }
+            stopAutoScrollBurst()
+            updatePillAppearance()
+        }
+    }
+
     private fun abortBurstPipeline() {
+        isPhase1ScrollingToBottom = false
+        stopAutoScrollBurst()
+        stopAutoCalibratePending()
         burstProducerJob?.cancel()
         burstConsumerJob?.cancel()
         burstDrainJob?.cancel()
+        a11yBurstJob?.cancel()
+        a11yBurstConsumerJob?.cancel()
         burstProducerJob = null
         burstConsumerJob = null
         burstDrainJob = null
+        a11yBurstJob = null
+        a11yBurstConsumerJob = null
+        a11yBurstSignal?.close()
+        a11yBurstSignal = null
+        a11yBurstSnapshotChannel?.close()
+        a11yBurstSnapshotChannel = null
         burstFrameChannel?.let { ch ->
             ch.close()
             while (true) {
@@ -2239,20 +3199,14 @@ class TranslatorOverlayService : Service() {
         burstQueuedCount.set(0)
     }
 
-    private fun startBurstCapture() {
+    private fun startBurstCapture(pauseForPhase1: Boolean = false) {
         if (isBurstCapturing || isPaused) return
-        if (isAccessibilityMode && mediaProjection == null) {
-            val i = Intent(this, com.contextlens.translator.ProjectionGrantActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                putExtra(com.contextlens.translator.ProjectionGrantActivity.EXTRA_AFTER_ACTION, com.contextlens.translator.ProjectionGrantActivity.ACTION_BURST)
-            }
-            runCatching { startActivity(i) }
-            return
-        }
         scanJob?.cancel()
         autoLoopJob?.cancel()
+        stopAccessibilityPrefetcher()
         replyJob?.cancel()
         abortBurstPipeline()
+        isPhase1ScrollingToBottom = pauseForPhase1
         app.coordinator.resetScrollAnchor()
         isScanning = false
         isTranslatingReply = false
@@ -2261,6 +3215,7 @@ class TranslatorOverlayService : Service() {
         pillPool?.clearAll()
         lastPlaced = emptyList()
         lastDetectedSig = null
+        lastA11ySig = ""
         setNotesVisible(false)
         setReplyCardVisible(false)
         setQuickMenuVisible(false)
@@ -2268,8 +3223,36 @@ class TranslatorOverlayService : Service() {
         isBurstCapturing = true
         burstCapturedCount = 0
         burstSyncedAlerted = false
+        burstSawUnseenZone = false
         burstTouchedSessions.clear()
         burstBaselineBySession.clear()
+
+        if (isAccessibilityMode) {
+            // Zero-screenshot, zero-OCR A1 Burst Mode: ~2ms per scroll event, works at rapid flick speed!
+            com.contextlens.translator.data.DiagnosticLog.log("A11Y_BURST", "Started A1 burst capture")
+            val sigCh = Channel<Unit>(Channel.CONFLATED)
+            val snapCh = Channel<Pair<AccessibilityScreenSnapshot, Long>>(capacity = 64)
+            a11yBurstSignal = sigCh
+            a11yBurstSnapshotChannel = snapCh
+            burstQueuedCount.set(0)
+            updatePillAppearance()
+            _state.update {
+                it.copy(
+                    isBurstCapturing = true,
+                    burstCapturedCount = 0,
+                    burstSyncedToExisting = false,
+                    statusText = "無障礙極速直讀掃描中（免截圖免 OCR）：可高速滑動，滑完點懸浮球開始翻譯",
+                    placedBubbles = emptyList(),
+                )
+            }
+            refreshNotification()
+            Toast.makeText(this, "極速純掃描開始（無障礙直讀，免截圖）：可高速滑動，滑完點懸浮球結束", Toast.LENGTH_SHORT).show()
+            sigCh.trySend(Unit)
+            a11yBurstJob = serviceScope.launch { runAccessibilityBurstProducer(sigCh, snapCh) }
+            a11yBurstConsumerJob = serviceScope.launch(Dispatchers.IO) { runAccessibilityBurstConsumer(snapCh) }
+            return
+        }
+
         val channel = Channel<Bitmap>(capacity = 24)
         burstFrameChannel = channel
         burstQueuedCount.set(0)
@@ -2287,6 +3270,128 @@ class TranslatorOverlayService : Service() {
         Toast.makeText(this, "極速純掃描開始（並行緩衝）：可正常速度滑動，滑完點懸浮球結束", Toast.LENGTH_SHORT).show()
         burstProducerJob = serviceScope.launch { runBurstProducer(channel) }
         burstConsumerJob = serviceScope.launch { runBurstConsumer(channel) }
+    }
+
+    /**
+     * Ultra-fast A1 Burst Producer (~30ms cadence, ~2ms per tree walk): never blocks on Room SQLite
+     * I/O so fast flings still capture 25–33 FPS with heavy overlap and never skip date dividers.
+     */
+    private suspend fun runAccessibilityBurstProducer(
+        signal: Channel<Unit>,
+        outChannel: Channel<Pair<AccessibilityScreenSnapshot, Long>>,
+    ) {
+        var lastBurstSig = ""
+        var lastRejectLog = ""
+        while (serviceScope.isActive && isBurstCapturing && !isPaused) {
+            withTimeoutOrNull(35L) { signal.receive() }
+            if (!isBurstCapturing || isPaused || !isCapturedContentVisible || isPhase1ScrollingToBottom) {
+                if (isPhase1ScrollingToBottom) lastBurstSig = ""
+                continue
+            }
+            val a11y = ContextLensAccessibilityService.instance ?: continue
+            val settings = app.settingsStore.load()
+            val snap = a11y.extractCurrentChatScreen(screenW, screenH, settings.requireHangul) ?: continue
+            if (snap.bubbles.isEmpty() && snap.dateDividers.isEmpty()) {
+                val rejKey = "${snap.packageName}|${snap.rejectReason}|${snap.rawHeaderTitle}"
+                if (rejKey != lastRejectLog) {
+                    lastRejectLog = rejKey
+                    com.contextlens.translator.data.DiagnosticLog.log(
+                        "A11Y_BURST",
+                        "skip pkg=${snap.packageName} header='${snap.rawHeaderTitle}' input=${snap.hasBottomInputBar} reject='${snap.rejectReason}' nodes=${snap.totalNodeCount} sample=[${snap.rawTextSample}]",
+                    )
+                }
+                continue
+            }
+            if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(snap.rawHeaderTitle).isEmpty()) continue
+
+            val sig = buildString {
+                append(snap.rawHeaderTitle).append('|')
+                snap.dateDividers.forEach { (cy, iso) -> append(iso).append('@').append(cy / 16).append(',') }
+                snap.bubbles.forEach { append(it.ocrText).append('@').append(it.bbox.top / 12).append(';') }
+            }
+            if (sig == lastBurstSig) continue
+            lastBurstSig = sig
+            lastRejectLog = ""
+
+            val nowMs = System.currentTimeMillis()
+            if (outChannel.trySend(snap to nowMs).isSuccess) {
+                burstQueuedCount.incrementAndGet()
+            }
+        }
+    }
+
+    /**
+     * Background Room Consumer for A1 Burst snapshots: ingests queued Accessibility snapshots in
+     * exact chronological capture order without ever slowing down the 30ms producer.
+     */
+    private suspend fun runAccessibilityBurstConsumer(
+        channel: Channel<Pair<AccessibilityScreenSnapshot, Long>>,
+    ) {
+        for ((snap, capturedAtMs) in channel) {
+            burstQueuedCount.decrementAndGet().coerceAtLeast(0)
+            val settings = app.settingsStore.load()
+            val packId = app.glossaryEngine.currentPack().id
+            val (sid, _) = app.coordinator.resolveArtistSession(snap.rawHeaderTitle, packId)
+            val baseline = burstBaselineBySession.getOrPut(sid) {
+                app.coordinator.snapshotVerifiedIds(sid)
+            }
+            val res = app.coordinator.ingestBurstScreen(
+                bubbles = snap.bubbles,
+                settings = settings,
+                rawArtistTitle = snap.rawHeaderTitle,
+                dateDividers = snap.dateDividers,
+                baselineVerifiedIds = baseline,
+                frameTimeMs = capturedAtMs,
+                isAtChatBottom = snap.isAtChatBottom,
+            )
+            com.contextlens.translator.data.DiagnosticLog.log(
+                "A11Y_BURST",
+                "frame header='${snap.rawHeaderTitle}' bubbles=${snap.bubbles.size} divs=${snap.dateDividers.map { it.second }} +new=${res.newlyAddedCount} +pend=${res.pendingAddedCount} healed=${res.autoHealedCount} total=${burstCapturedCount + res.newlyAddedCount} q=${burstQueuedCount.get()}",
+            )
+
+            if (res.sessionId > 0L) burstTouchedSessions.add(res.sessionId)
+            val prevCount = burstCapturedCount
+            burstCapturedCount += res.newlyAddedCount
+            // Only arm "saw unseen zone" once we scroll through a frame with genuinely new messages
+            // that is NOT still overlapping already-verified messages (prevents swipe-1 false stop
+            // when Auto-Scroll starts inside existing verified history and sees +1 new alongside vMatch>0).
+            if (!res.hitExistingVerifiedAnchor && res.newlyAddedCount > 0) {
+                burstSawUnseenZone = true
+            }
+            val suppressSyncToast = isAutoCalibratingPending || isAutoScrollingBurst
+            val newlySynced = res.hitExistingVerifiedAnchor && !burstSyncedAlerted && !suppressSyncToast
+            if (newlySynced) {
+                burstSyncedAlerted = true
+                withContext(Dispatchers.Main) {
+                    vibrateShort()
+                    Toast.makeText(
+                        this@TranslatorOverlayService,
+                        "✓ 已銜接上次紀錄（新增 $burstCapturedCount 則），點綠色懸浮球開始背景翻譯",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+            if (burstCapturedCount != prevCount || newlySynced || res.autoHealedCount > 0) {
+                withContext(Dispatchers.Main) {
+                    updatePillAppearance()
+                    val status = buildString {
+                        if (res.artistName.isNotBlank() && res.artistName != "未分類") append(res.artistName).append(" · ")
+                        append("無障礙直讀已收錄 $burstCapturedCount 則")
+                        if (burstSyncedAlerted) append(" · ✓已銜接上次紀錄")
+                        else if (res.autoHealedCount > 0) append(" · 自動歸位 ${res.autoHealedCount}")
+                    }
+                    _state.update {
+                        it.copy(
+                            activeArtistName = res.artistName,
+                            burstCapturedCount = burstCapturedCount,
+                            burstSyncedToExisting = burstSyncedAlerted,
+                            statusText = status,
+                        )
+                    }
+                    refreshNotification()
+                }
+            }
+        }
     }
 
     /**
@@ -2517,16 +3622,33 @@ class TranslatorOverlayService : Service() {
     }
 
     private fun stopBurstCaptureAndTranslate() {
-        if (!isBurstCapturing) return
+        isPhase1ScrollingToBottom = false
+        val wasAuto = isAutoScrollingBurst || isAutoCalibratingPending
+        stopAutoScrollBurst()
+        stopAutoCalibratePending()
+        if (!isBurstCapturing) {
+            if (wasAuto) updatePillAppearance()
+            return
+        }
         isBurstCapturing = false
         burstProducerJob?.cancel()
         burstProducerJob = null
+        a11yBurstJob?.cancel()
+        a11yBurstJob = null
+        a11yBurstSignal?.close()
+        a11yBurstSignal = null
 
         val ch = burstFrameChannel
         val consumer = burstConsumerJob
         burstFrameChannel = null
         burstConsumerJob = null
         ch?.close()
+
+        val a11yCh = a11yBurstSnapshotChannel
+        val a11yConsumer = a11yBurstConsumerJob
+        a11yBurstSnapshotChannel = null
+        a11yBurstConsumerJob = null
+        a11yCh?.close()
 
         val pendingFrames = burstQueuedCount.get().coerceAtLeast(0)
         if (pendingFrames > 0) {
@@ -2541,6 +3663,12 @@ class TranslatorOverlayService : Service() {
 
         burstDrainJob?.cancel()
         burstDrainJob = serviceScope.launch {
+            if (a11yConsumer != null) {
+                val finished = withTimeoutOrNull(12_000L) { a11yConsumer.join() }
+                if (finished == null) {
+                    a11yConsumer.cancel()
+                }
+            }
             if (consumer != null) {
                 val finished = withTimeoutOrNull(8_000L) { consumer.join() }
                 if (finished == null) {
@@ -2627,6 +3755,21 @@ class TranslatorOverlayService : Service() {
                     }
                     cumulativeScrollDy = 0
                     triggerScan(isAuto = true, scrollDir = dir)
+                } else if (
+                    !autoPendingScan &&
+                    !isScanning &&
+                    !isKeyboardOpen &&
+                    (pillPool?.activeCount ?: 0) == 0 &&
+                    (now - lastAutoChangeMs) >= 850L
+                ) {
+                    // Self-healing watchdog: if user returned from an image viewer or navigated from
+                    // CHATS -> chatroom without a trailing scroll/content event, auto-recover cleanly.
+                    lastAutoChangeMs = now
+                    val a11y = ContextLensAccessibilityService.instance
+                    val probe = a11y?.extractCurrentChatScreen(screenW, screenH, app.settingsStore.load().requireHangul)
+                    if (probe != null && probe.rejectReason.isEmpty() && probe.bubbles.isNotEmpty()) {
+                        autoPendingScan = true
+                    }
                 }
                 continue
             }
@@ -2710,19 +3853,190 @@ class TranslatorOverlayService : Service() {
         }
     }
 
+    /**
+     * Zero-screenshot, zero-OCR A1 scan path for Accessibility mode (~2ms tree walk, 1:1 native screen coordinates).
+     */
+    private suspend fun runAccessibilityDirectScan(
+        isAuto: Boolean,
+        scrollDir: ScrollDirection,
+        settings: com.contextlens.translator.data.RuntimeSettings,
+        settingsFp: String,
+    ) {
+        val a11y = ContextLensAccessibilityService.instance ?: return
+        val snap = a11y.extractCurrentChatScreen(screenW, screenH, settings.requireHangul)
+        if (snap == null) {
+            if (!isAuto) _state.update { it.copy(statusText = "尚無可讀取的無障礙畫面") }
+            return
+        }
+
+        if (!a11yProbedOnce) {
+            a11yProbedOnce = true
+            com.contextlens.translator.data.DiagnosticLog.log(
+                "A11Y_A1",
+                "pkg=${snap.packageName} header='${snap.rawHeaderTitle}' input=${snap.hasBottomInputBar} reject='${snap.rejectReason}' bubbles=${snap.bubbles.size} divs=${snap.dateDividers.map { it.second }} nodes=${snap.totalNodeCount} sample=[${snap.rawTextSample}]",
+            )
+        }
+
+        // Guard against transient room-entry banners obscuring the top chatroom title
+        if (com.contextlens.translator.nlp.ArtistNormalizer.normalizeKey(snap.rawHeaderTitle).isEmpty()) {
+            if (isAuto && emptyHeaderRetryCount < 2) {
+                emptyHeaderRetryCount++
+                lastAutoChangeMs = System.currentTimeMillis()
+                autoPendingScan = true
+                return
+            }
+        } else {
+            emptyHeaderRetryCount = 0
+        }
+
+        val sig = buildString {
+            append(snap.rawHeaderTitle).append('|').append(snap.rejectReason).append('|')
+            snap.dateDividers.forEach { (cy, iso) -> append(iso).append('@').append(cy / 8).append(',') }
+            snap.bubbles.forEach { append(it.ocrText).append('@').append(it.bbox.top).append(',').append(it.bbox.h).append(';') }
+        }
+        if (isAuto && (pillPool?.activeCount ?: 0) > 0 && sig == lastA11ySig && settingsFp == lastSettingsFp && lastPlaced.isNotEmpty()) {
+            return
+        }
+
+        if (sig != lastA11ySig) {
+            val firstRect = snap.bubbles.firstOrNull()?.bbox?.let { "(${it.left},${it.top},${it.right},${it.bottom})" } ?: "none"
+            val samplePart = if (snap.bubbles.isEmpty()) " sample=[${snap.rawTextSample}]" else ""
+            val geoPart = if (snap.debugGeometry.isNotBlank()) " geo=[${snap.debugGeometry}]" else ""
+            com.contextlens.translator.data.DiagnosticLog.log(
+                "A11Y_SCAN",
+                "pkg=${snap.packageName} header='${snap.rawHeaderTitle}' input=${snap.hasBottomInputBar} reject='${snap.rejectReason}' nodes=${snap.totalNodeCount} bubbles=${snap.bubbles.size} divs=${snap.dateDividers.map { it.second }} first=$firstRect$geoPart$samplePart",
+            )
+        }
+
+        lastRoi = snap.chatRoi
+        if (snap.bubbles.isEmpty()) {
+            pillPool?.clearAll()
+            lastPlaced = emptyList()
+            lastA11ySig = ""
+            if (notesVisible) renderNotesList()
+            // If we just opened a chatroom and its RecyclerView hasn't finished populating yet,
+            // retry up to 4 times (~400ms apart) so the orb never stays idle without translating.
+            if (isAuto && snap.rejectReason.isEmpty() && emptyHeaderRetryCount < 4) {
+                emptyHeaderRetryCount++
+                lastAutoChangeMs = System.currentTimeMillis() + 200L
+                autoPendingScan = true
+                return
+            }
+            _state.update { it.copy(statusText = "目前畫面未偵測到待翻譯韓文氣泡", placedBubbles = emptyList()) }
+            return
+        }
+        emptyHeaderRetryCount = 0
+
+        if (!settings.hasAnyApiKey) {
+            _state.update { it.copy(statusText = "尚未設定 API Key，請至「設定」分頁填入") }
+            return
+        }
+
+        var screenMovedDuringScan = false
+        suspend fun renderA11yMap(
+            byId: Map<String, com.contextlens.translator.data.TranslationResult>,
+            keys: Map<String, String>,
+        ): List<PlacedBubble> {
+            if (screenMovedDuringScan) return emptyList()
+            val placed = LayoutSolver.solve(
+                inputs = snap.bubbles.filter { !it.isMediaAnchor }.map { b ->
+                    LayoutSolver.LayoutInput(
+                        key = keys[b.id] ?: b.id,
+                        bubble = b,
+                        translation = byId[b.id],
+                        isLoading = byId[b.id] == null,
+                    )
+                },
+                chatRoi = snap.chatRoi,
+                obstacles = snap.timestampRects,
+                measurer = textMeasurer,
+                highlightText = settings.userNickname.trim(),
+            )
+            withContext(Dispatchers.Main.immediate) {
+                if (isPaused || isKeyboardOpen || replyCardVisible) return@withContext
+                if (autoPendingScan || !isCapturedContentVisible) {
+                    screenMovedDuringScan = true
+                    pillPool?.clearAll()
+                    lastPlaced = emptyList()
+                    lastA11ySig = ""
+                    return@withContext
+                }
+                lastPlaced = placed
+                // Native 1:1 screen coordinates (capW = screenW, capH = screenH)
+                pillPool?.render(placed, snap.chatRoi, screenW, screenH, screenW, screenH)
+            }
+            return if (screenMovedDuringScan) emptyList() else placed
+        }
+
+        val outcome = withContext(Dispatchers.IO) {
+            app.coordinator.translateBubbles(
+                bubbles = snap.bubbles,
+                settings = settings,
+                rawArtistTitle = snap.rawHeaderTitle,
+                dateDividers = snap.dateDividers,
+                scrollDir = scrollDir,
+                isAtChatBottom = snap.isAtChatBottom,
+            ) { partialMap, partialKeys ->
+                renderA11yMap(partialMap, partialKeys)
+            }
+        }
+
+        val finalPlaced = renderA11yMap(outcome.byBubbleId, outcome.cacheKeyByBubbleId)
+        if (screenMovedDuringScan) return
+
+        lastPlaced = finalPlaced
+        lastScreenContext = snap.bubbles.map { ContextTurn(it.ocrText, it.replyToText) }
+        lastA11ySig = sig
+        lastSettingsFp = settingsFp
+
+        val routeLabel = outcome.route?.let {
+            val eff = it.reasoningEffort?.takeIf { e -> e != "none" }?.let { e -> " ($e)" }.orEmpty()
+            "${it.tier.badgeLabel} · ${it.model}$eff"
+        } ?: if (outcome.cacheHits > 0) "全部命中快取" else ""
+        val status = buildString {
+            if (outcome.artistName.isNotBlank() && outcome.artistName != "未分類") {
+                append(outcome.artistName).append(" · ")
+            }
+            append("直讀已譯 ${finalPlaced.size} 則")
+            if (outcome.cacheHits > 0) append("（快取 ${outcome.cacheHits}）")
+            if (outcome.autoHealedCount > 0) append(" · 自動歸位 ${outcome.autoHealedCount}")
+            if (outcome.pendingAddedCount > 0) append(" · +${outcome.pendingAddedCount} 待校正")
+            if (outcome.apiCalled) append(" · ${outcome.latencyMs}ms")
+        }
+        notesStatusView?.text = status
+        _state.update {
+            it.copy(
+                activeArtistName = outcome.artistName,
+                statusText = status,
+                lastRouteLabel = routeLabel.ifBlank { it.lastRouteLabel },
+                lastLatencyMs = if (outcome.apiCalled) outcome.latencyMs else it.lastLatencyMs,
+                cacheHits = it.cacheHits + outcome.cacheHits,
+                apiCalls = it.apiCalls + if (outcome.apiCalled) 1 else 0,
+                totalCharsSaved = it.totalCharsSaved + outcome.charsSaved,
+                placedBubbles = finalPlaced,
+            )
+        }
+        if (notesVisible) renderNotesList()
+    }
+
     private fun triggerScan(isAuto: Boolean, scrollDir: ScrollDirection = ScrollDirection.NONE) {
         if (isScanning || isPaused || isKeyboardOpen || replyCardVisible) return
         scanJob?.cancel()
         scanJob = serviceScope.launch {
             isScanning = true
             autoPendingScan = false
-            bubbleLabel?.text = "…"
+            updatePillAppearance()
             val settings = app.settingsStore.load()
             val settingsFp = app.glossaryEngine.fingerprint(settings)
             val hadActivePills = (pillPool?.activeCount ?: 0) > 0
             val wasNotes = notesVisible
 
             try {
+                if (isAccessibilityMode) {
+                    runAccessibilityDirectScan(isAuto, scrollDir, settings, settingsFp)
+                    return@launch
+                }
+
                 // Briefly hide our own opaque pills & notes and drain stale frames so we read clean Korean
                 if (hadActivePills) pillPool?.setTemporarilyHidden(true)
                 if (wasNotes) notesView?.visibility = View.INVISIBLE
@@ -2732,22 +4046,10 @@ class TranslatorOverlayService : Service() {
                 }
 
                 var frame: Bitmap? = null
-                if (isAccessibilityMode) {
-                    val a11y = ContextLensAccessibilityService.instance
-                    if (a11y != null) {
-                        if (!a11yProbedOnce) {
-                            a11yProbedOnce = true
-                            val summary = a11y.probeTextTreeSummary()
-                            com.contextlens.translator.data.DiagnosticLog.log("A11Y_TREE", summary)
-                        }
-                        frame = a11y.captureScreenshotBitmap(captureW, captureH)
-                    }
-                } else {
-                    for (attempt in 0 until 5) {
-                        frame = acquireLatestBitmap()
-                        if (frame != null) break
-                        delay(28L)
-                    }
+                for (attempt in 0 until 5) {
+                    frame = acquireLatestBitmap()
+                    if (frame != null) break
+                    delay(28L)
                 }
 
                 if (wasNotes) notesView?.visibility = View.VISIBLE
@@ -2928,6 +4230,7 @@ class TranslatorOverlayService : Service() {
                         chatRoi = det.chatRoi,
                         obstacles = obstacles,
                         measurer = textMeasurer,
+                        highlightText = settings.userNickname.trim(),
                     )
                     withContext(Dispatchers.Main.immediate) {
                         if (isPaused || isKeyboardOpen || replyCardVisible) return@withContext
@@ -3104,8 +4407,15 @@ class TranslatorOverlayService : Service() {
     }
 
     private fun refreshNotification() {
+        if (isStopping) return
         val nm = getSystemService(NotificationManager::class.java)
         runCatching { nm.notify(NOTIF_ID, buildNotification()) }
+    }
+
+    private fun clearNotificationNow() {
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        val nm = getSystemService(NotificationManager::class.java)
+        runCatching { nm.cancel(NOTIF_ID) }
     }
 
     private fun buildNotification(): Notification {
@@ -3135,8 +4445,8 @@ class TranslatorOverlayService : Service() {
             else -> "ContextLens 自動翻譯中"
         }
         val text = when {
-            isScreenRecording && isBurstCapturing -> "錄影中 ${recordClock()}，同時純掃描。停止錄影後存到「影片/ContextLens」"
-            isScreenRecording -> "正在錄製螢幕（無聲音），停止後存到「影片/ContextLens」"
+            isScreenRecording && isBurstCapturing -> "錄影中 ${recordClock()}，同時純掃描。停止錄影後存到「Download/ContextLens」"
+            isScreenRecording -> "正在錄製螢幕（無聲音），停止後存到「Download/ContextLens」"
             isBurstCapturing -> "僅本機離線 OCR（不打 API），滑完點「完成掃描」開始背景批次翻譯"
             bgTranslateTotal > 0 -> "正在背景大包裝翻譯「$bgTranslateArtist」，可切去其他 App 或鎖屏"
             isPaused -> "已隱藏譯文覆蓋層，點懸浮球或「開啟」免重授權恢復"
@@ -3160,10 +4470,36 @@ class TranslatorOverlayService : Service() {
             .build()
     }
 
+    private fun ensureForegroundBeforeEarlyStop() {
+        runCatching {
+            ServiceCompat.startForeground(
+                this,
+                NOTIF_ID,
+                buildNotification(),
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                } else {
+                    0
+                },
+            )
+        }
+    }
+
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).roundToInt()
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        if (isAccessibilityMode && !isScreenRecording && !isBurstCapturing && bgTranslateTotal == 0) {
+            isStopping = true
+            clearNotificationNow()
+            stopSelf()
+        }
+    }
+
     override fun onDestroy() {
+        isStopping = true
+        clearNotificationNow()
         unregisterAccessibilityHooks()
         isAccessibilityMode = false
         stopScreenRecording(announce = false)
@@ -3184,7 +4520,7 @@ class TranslatorOverlayService : Service() {
         replyCardView?.let { runCatching { windowManager.removeView(it) } }
         imeProbeView = null
         bubbleView = null
-        bubbleBg = null
+        bubbleOrbView = null
         quickMenuView = null
         quickMenuParams = null
         replyToastView = null
@@ -3214,6 +4550,8 @@ class TranslatorOverlayService : Service() {
     }
 
     companion object {
+        @Volatile
+        var isStopping: Boolean = false
         const val ACTION_START = "com.contextlens.translator.START"
         const val ACTION_START_ACCESSIBILITY = "com.contextlens.translator.START_ACCESSIBILITY"
         const val ACTION_UPGRADE_PROJECTION = "com.contextlens.translator.UPGRADE_PROJECTION"
@@ -3426,28 +4764,30 @@ private class BubbleWindowPool(
             if (firstSlot == null) firstSlot = slot
         }
 
-        // One-shot OEM offset calibration (handles any vendor WM status-bar shift automatically)
+        // One-shot vertical OEM status-bar offset calibration only.
+        // Never calibrate horizontal X (status bars are vertical-only; async Binder IPC on first
+        // layout can momentarily report loc[0]==0 which would otherwise shift all pills left!).
         if (!calibratedOnce && firstSlot != null) {
             val probe = firstSlot
-            probe.view.post {
-                if (!probe.active || probe.view.visibility != View.VISIBLE) return@post
+            probe.view.postDelayed({
+                if (!probe.active || probe.view.visibility != View.VISIBLE) return@postDelayed
                 val loc = IntArray(2)
                 probe.view.getLocationOnScreen(loc)
-                val dx = probe.expectedX - loc[0]
+                // Only trust measurement once WindowManager has actually committed X
+                if (abs(probe.expectedX - loc[0]) > 4) return@postDelayed
                 val dy = probe.expectedY - loc[1]
                 calibratedOnce = true
-                if ((abs(dx) in 2..200) || (abs(dy) in 2..200)) {
-                    calibratedOffsetX += dx
+                if (abs(dy) in 2..140) {
                     calibratedOffsetY += dy
                     for (s in slots) {
                         if (s.active) {
-                            s.params.x = s.expectedX + calibratedOffsetX
+                            s.params.x = s.expectedX
                             s.params.y = s.expectedY + calibratedOffsetY
                             runCatching { windowManager.updateViewLayout(s.view, s.params) }
                         }
                     }
                 }
-            }
+            }, 60L)
         }
     }
 
@@ -3648,16 +4988,18 @@ private class BubblePillView(
         canvas.translate(-winL.toFloat(), -winT.toFloat())
         canvas.scale(sx, sy)
 
-        val rad = max(8f, min(pb.cornerRadius, min(r.w, r.h) * 0.45f))
-        val sharpCorner = rad * 0.18f
+        val rad = max(8f, min(pb.cornerRadius, min(r.w, r.h) * 0.48f))
+        // Match chat app speech-bubble geometry: left-aligned artist bubbles have a tighter top-left
+        // corner (~28% radius) and smooth rounded corners on the other 3 sides so the original
+        // bubble never peeks out behind the translation pill.
         val tlR = when {
             pb.clippedTop || pb.hasReplyQuoteAbove -> 0f
-            !pb.isRightAligned -> sharpCorner
+            !pb.isQuoteCard && !pb.isRightAligned -> max(4f, rad * 0.28f)
             else -> rad
         }
         val trR = when {
             pb.clippedTop || pb.hasReplyQuoteAbove -> 0f
-            pb.isRightAligned -> sharpCorner
+            !pb.isQuoteCard && pb.isRightAligned -> max(4f, rad * 0.28f)
             else -> rad
         }
         val botR = if (pb.clippedBottom) 0f else rad
@@ -3715,7 +5057,34 @@ private class BubblePillView(
 
         for (idx in lines.indices) {
             val baseline = startY + idx * pb.lineHeightPx - fm.ascent
-            canvas.drawText(lines[idx], pb.textRect.left.toFloat(), baseline, textPaint)
+            val line = lines[idx]
+            val hl = pb.highlightText
+            if (hl.isEmpty() || !line.contains(hl)) {
+                canvas.drawText(line, pb.textRect.left.toFloat(), baseline, textPaint)
+            } else {
+                var cx = pb.textRect.left.toFloat()
+                var pos = 0
+                while (pos < line.length) {
+                    val found = line.indexOf(hl, pos)
+                    if (found < 0) {
+                        textPaint.color = pb.fgColor or (0xFF shl 24)
+                        canvas.drawText(line.substring(pos), cx, baseline, textPaint)
+                        break
+                    }
+                    if (found > pos) {
+                        val before = line.substring(pos, found)
+                        textPaint.color = pb.fgColor or (0xFF shl 24)
+                        canvas.drawText(before, cx, baseline, textPaint)
+                        cx += textPaint.measureText(before)
+                    }
+                    // Render user nickname in crisp red (preserving full-color emojis natively)
+                    textPaint.color = Color.rgb(208, 46, 46)
+                    canvas.drawText(hl, cx, baseline, textPaint)
+                    cx += textPaint.measureText(hl)
+                    pos = found + hl.length
+                }
+                textPaint.color = pb.fgColor or (0xFF shl 24)
+            }
         }
 
         if (pb.emojiPixels.isNotEmpty() && !pb.truncated) {
@@ -3746,9 +5115,9 @@ private class BubblePillView(
             val bfm = badgeTextPaint.fontMetrics
             canvas.drawText("…", br.centerX(), br.centerY() - (bfm.ascent + bfm.descent) * 0.5f, badgeTextPaint)
         } else if (pb.hasNotes) {
-            val dot = max(7f, min(11f, pb.fontSizePx * 0.30f))
-            badgePaint.color = Color.argb(220, 86, 180, 233)
-            canvas.drawCircle(r.right - dot - 4f, r.top + dot + 3f, dot * 0.5f, badgePaint)
+            val dot = max(6f, min(9f, pb.fontSizePx * 0.26f))
+            badgePaint.color = Color.argb(190, 58, 99, 81)
+            canvas.drawCircle(r.right - dot - 10f, r.top + dot + 8f, dot * 0.5f, badgePaint)
         }
 
         canvas.restore()

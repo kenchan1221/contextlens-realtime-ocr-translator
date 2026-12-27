@@ -106,6 +106,36 @@ object TimelineOrderer {
     const val RANK_STEP = 1000.0
     private const val MIN_GAP = 1e-4
 
+    /**
+     * Mathematically safe "today live-bottom" anchor inference:
+     * When the chatroom is at its live bottom (`isAtChatBottom == true`), no date divider is on
+     * screen, the latest already-verified message in this chatroom is ALREADY dated `todayIso`
+     * (confirmed) with a known `sentTimeMin`, and all on-screen timestamps are monotonically
+     * non-decreasing within `[latestVerified.sentTimeMin .. nowTimeMin + 2]`, those messages can
+     * ONLY belong to `todayIso` — even if tall stickers/photos pushed the previous message off-screen.
+     */
+    fun inferTodayLiveBottomDate(
+        verified: List<ExistingTimelineNode>,
+        screen: List<ScreenTimelineNode>,
+        dateDividers: List<Pair<Int, String>>,
+        isAtChatBottom: Boolean,
+        todayIso: String,
+        nowTimeMin: Int,
+    ): String? {
+        if (!isAtChatBottom || dateDividers.isNotEmpty() || screen.isEmpty()) return null
+        val latest = verified.lastOrNull() ?: return null
+        if (latest.sentDate != todayIso || !latest.dateConfirmed) return null
+        val floorMin = latest.sentTimeMin ?: return null
+        val screenTimes = screen.mapNotNull { it.sentTimeMin }
+        if (screenTimes.isEmpty()) return null
+        if (screenTimes.first() < floorMin) return null
+        if (screenTimes.last() > nowTimeMin + 2) return null
+        for (i in 1 until screenTimes.size) {
+            if (screenTimes[i] < screenTimes[i - 1]) return null
+        }
+        return todayIso
+    }
+
     private data class Overlap(
         val batchId: Long,
         val nodes: List<ExistingTimelineNode>,
@@ -181,7 +211,15 @@ object TimelineOrderer {
             val cuts = sortedSetOf(0, nodes.size)
             splitAtMidnight(nodes.indices) { nodes[it].sentTimeMin ?: -1 }.forEach { cuts.add(it.first) }
             val (firstScreen, firstStored) = anchors.first()
-            if (sConfirmed[firstScreen] && anchors.any { (si, ei) -> isDateAnchor(screen[si], nodes[ei]) }) {
+            val anyReliableAnchor = anchors.any { (si, ei) ->
+                isDateAnchor(screen[si], nodes[ei]) || motion.links[si] == nodes[ei].id
+            } || anchors.count { (si, ei) ->
+                screen[si].sourceHash == nodes[ei].sourceHash &&
+                    screen[si].sentTimeMin != null &&
+                    screen[si].sentTimeMin == nodes[ei].sentTimeMin &&
+                    letterCount(screen[si].normalizedText) >= 2
+            } >= 2
+            if (sConfirmed[firstScreen] && anyReliableAnchor) {
                 cuts.add(firstStored)
             }
             for ((left, right) in anchors.zipWithNext()) {
@@ -196,7 +234,19 @@ object TimelineOrderer {
                 if (id != batchId) for (node in part) moves[node.id] = id
                 val matches = anchors.filter { it.second in start until end }.map { (si, ei) -> si to ei - start }
                 if (matches.isEmpty()) continue
-                val reliable = matches.any { (si, ei) -> isDateAnchor(screen[si], part[ei]) }
+                // Frame-to-frame motion tracking (`motion.links`) or >=2 distinct timed exact bubbles
+                // proves physical continuity with the pending batch even when every bubble in the
+                // overlap happens to be a short (<5 char) phrase like "안농" / "뭐행" / "비 시러".
+                val trackedOverlap = matches.any { (si, ei) -> motion.links[si] == part[ei].id }
+                val multiTimedExact = matches.count { (si, ei) ->
+                    screen[si].sourceHash == part[ei].sourceHash &&
+                        screen[si].sentTimeMin != null &&
+                        screen[si].sentTimeMin == part[ei].sentTimeMin &&
+                        letterCount(screen[si].normalizedText) >= 2
+                } >= 2
+                val reliable = matches.any { (si, ei) -> isDateAnchor(screen[si], part[ei]) } ||
+                    trackedOverlap ||
+                    multiTimedExact
                 overlaps[runAt[matches.first().first]].add(Overlap(id, part, matches, reliable))
             }
         }
@@ -601,44 +651,14 @@ object TimelineOrderer {
             }
         }
 
-        if (subAnchors.isNotEmpty()) {
-            val firstPos = posInSubset[subAnchors.first().first]!!
-            if (firstPos > 0) {
-                val run = subsetIndices.subList(0, firstPos)
-                val prevEx = existing.getOrNull(subAnchors.first().second - 1)
-                placeRun(run, prevEx?.orderRank, existing[subAnchors.first().second].orderRank)
-            }
-            for (ai in 0 until subAnchors.size - 1) {
-                val aL = subAnchors[ai]
-                val aR = subAnchors[ai + 1]
-                val pL = posInSubset[aL.first]!!
-                val pR = posInSubset[aR.first]!!
-                if (pR - pL > 1) {
-                    val run = subsetIndices.subList(pL + 1, pR)
-                    val leftRank = existing[aL.second].orderRank
-                    val rightRank = if (aR.second == aL.second + 1) existing[aR.second].orderRank
-                    else existing[aL.second + 1].orderRank
-                    placeRun(run, leftRank, rightRank)
-                }
-            }
-            val lastPos = posInSubset[subAnchors.last().first]!!
-            if (lastPos < subsetIndices.lastIndex) {
-                val run = subsetIndices.subList(lastPos + 1, subsetIndices.size)
-                val nextEx = existing.getOrNull(subAnchors.last().second + 1)
-                placeRun(run, existing[subAnchors.last().second].orderRank, nextEx?.orderRank)
-            }
-        } else if (existing.isEmpty() || !useDateSlotWhenUnanchored) {
-            val tail = existing.lastOrNull()?.orderRank
-            placeRun(subsetIndices, tail, null)
-        } else {
-            // Every unanchored verified subset carries an exact divider-confirmed date; group by date if >1 divider on screen
+        val insertedVirtual by lazy { existing.map { it.orderRank to it }.toMutableList() }
+        fun placeByDateSlot(indices: List<Int>) {
             var cur = 0
-            val insertedVirtual = existing.map { it.orderRank to it }.toMutableList()
-            while (cur < subsetIndices.size) {
-                val d = sDate[subsetIndices[cur]]
+            while (cur < indices.size) {
+                val d = sDate[indices[cur]]
                 var end = cur + 1
-                while (end < subsetIndices.size && sDate[subsetIndices[end]] == d) end++
-                val group = subsetIndices.subList(cur, end)
+                while (end < indices.size && sDate[indices[end]] == d) end++
+                val group = indices.subList(cur, end)
                 val insertIdx = if (d != null) {
                     findDateInsertionIndex(
                         insertedVirtual.map { it.second },
@@ -651,7 +671,6 @@ object TimelineOrderer {
                 val leftRank = insertedVirtual.getOrNull(insertIdx - 1)?.first
                 val rightRank = insertedVirtual.getOrNull(insertIdx)?.first
                 placeRun(group, leftRank, rightRank)
-                // Track virtual placement so a second date group on the same screen orders strictly after the first
                 val lastPlaced = rankByScreen[group.last()] ?: 0.0
                 insertedVirtual.add(
                     insertIdx,
@@ -659,6 +678,64 @@ object TimelineOrderer {
                 )
                 cur = end
             }
+        }
+
+        if (subAnchors.isNotEmpty()) {
+            val firstPos = posInSubset[subAnchors.first().first]!!
+            if (firstPos > 0) {
+                val run = subsetIndices.subList(0, firstPos)
+                val anchorDate = existing[subAnchors.first().second].sentDate
+                val (crossDate, sameDate) = if (useDateSlotWhenUnanchored && anchorDate != null) {
+                    run.partition { si -> sDate[si]?.toString()?.let { it != anchorDate } == true }
+                } else {
+                    emptyList<Int>() to run
+                }
+                if (crossDate.isNotEmpty()) placeByDateSlot(crossDate)
+                if (sameDate.isNotEmpty()) {
+                    val prevEx = existing.getOrNull(subAnchors.first().second - 1)
+                    placeRun(sameDate, prevEx?.orderRank, existing[subAnchors.first().second].orderRank)
+                }
+            }
+            for (ai in 0 until subAnchors.size - 1) {
+                val aL = subAnchors[ai]
+                val aR = subAnchors[ai + 1]
+                val pL = posInSubset[aL.first]!!
+                val pR = posInSubset[aR.first]!!
+                if (pR - pL > 1) {
+                    val run = subsetIndices.subList(pL + 1, pR)
+                    val leftDate = existing[aL.second].sentDate
+                    val rightDate = existing[aR.second].sentDate
+                    if (useDateSlotWhenUnanchored && leftDate != null && rightDate != null && leftDate != rightDate) {
+                        placeByDateSlot(run)
+                    } else {
+                        val leftRank = existing[aL.second].orderRank
+                        val rightRank = if (aR.second == aL.second + 1) existing[aR.second].orderRank
+                        else existing[aL.second + 1].orderRank
+                        placeRun(run, leftRank, rightRank)
+                    }
+                }
+            }
+            val lastPos = posInSubset[subAnchors.last().first]!!
+            if (lastPos < subsetIndices.lastIndex) {
+                val run = subsetIndices.subList(lastPos + 1, subsetIndices.size)
+                val anchorDate = existing[subAnchors.last().second].sentDate
+                val (crossDate, sameDate) = if (useDateSlotWhenUnanchored && anchorDate != null) {
+                    run.partition { si -> sDate[si]?.toString()?.let { it != anchorDate } == true }
+                } else {
+                    emptyList<Int>() to run
+                }
+                if (sameDate.isNotEmpty()) {
+                    val nextEx = existing.getOrNull(subAnchors.last().second + 1)
+                    placeRun(sameDate, existing[subAnchors.last().second].orderRank, nextEx?.orderRank)
+                }
+                if (crossDate.isNotEmpty()) placeByDateSlot(crossDate)
+            }
+        } else if (existing.isEmpty() || !useDateSlotWhenUnanchored) {
+            val tail = existing.lastOrNull()?.orderRank
+            placeRun(subsetIndices, tail, null)
+        } else {
+            // Every unanchored verified subset carries an exact divider-confirmed date; group by date if >1 divider on screen
+            placeByDateSlot(subsetIndices)
         }
 
         val matched = subAnchors.map { (si, ei) ->
@@ -772,6 +849,7 @@ object TimelineOrderer {
             if (day != null && e.pendingBeforeDate != null && day >= e.pendingBeforeDate) return false
             return !sConfirmed[si] || !e.dateConfirmed || day == null || e.sentDate == null || day == e.sentDate
         }
+        val linkedExistingIds = if (motion.links.isEmpty()) emptySet() else motion.links.values.toHashSet()
         val cands = mutableListOf<Cand>()
         for (si in range) {
             val s = screen[si]
@@ -781,7 +859,14 @@ object TimelineOrderer {
             for ((ei, e) in existing.withIndex()) {
                 if (!compatibleDate(si, e) || !compatibleReply(s, e)) continue
                 val tracked = motion.links[si] == e.id
-                if (!tracked && motion.links.isNotEmpty() && (e.id in motion.previousIds || si in motion.links)) continue
+                if (!tracked && motion.links.isNotEmpty()) {
+                    if (si in motion.links || e.id in linkedExistingIds) continue
+                    // Only block an unclaimed previous-frame row if this is an untimed short reaction
+                    // (e.g. a newly scrolled-in "ㅋㅋㅋ" must not steal an off-screen "ㅋㅋㅋ").
+                    // Informative or timed bubbles that missed tracker tolerance due to slight Y-jitter
+                    // must still match their own existing row instead of duplicating!
+                    if (e.id in motion.previousIds && short && (s.sentTimeMin == null || s.sentTimeMin != e.sentTimeMin)) continue
+                }
                 val exact = s.sourceHash == e.sourceHash
                 val st = s.sentTimeMin
                 val et = e.sentTimeMin
@@ -850,9 +935,18 @@ object TimelineOrderer {
         chain.reverse()
 
         // A high alignment score is not date evidence: even consecutive reactions can recur on another day.
+        // However, when the date is ALREADY confirmed by an on-screen divider (`!pending && sConfirmed`),
+        // matching real-word short bubbles (letterCount >= 2) with exact text + timestamp on that same
+        // confirmed day is deduplication, not a date decision.
         if (chain.none { (si, ei) -> isDateAnchor(screen[si], existing[ei]) }) {
             val tracked = chain.any { (si, ei) -> motion.links[si] == existing[ei].id }
-            if (!pending && !(tracked && sConfirmed[chain.first().first])) return emptyList()
+            val confirmedSameDayExact = !pending && sConfirmed[chain.first().first] && chain.any { (si, ei) ->
+                screen[si].sourceHash == existing[ei].sourceHash &&
+                    screen[si].sentTimeMin != null &&
+                    screen[si].sentTimeMin == existing[ei].sentTimeMin &&
+                    letterCount(screen[si].normalizedText) >= 2
+            }
+            if (!pending && !((tracked || confirmedSameDayExact) && sConfirmed[chain.first().first])) return emptyList()
             if (pending && !tracked) return emptyList()
         }
         return chain
@@ -955,7 +1049,7 @@ object TimelineOrderer {
      */
     fun findDuplicateMessageIds(
         nodes: List<DedupeCandidate>,
-        windowSize: Int = 5,
+        windowSize: Int = 24,
     ): List<Long> {
         if (nodes.size < 2) return emptyList()
 
@@ -981,13 +1075,15 @@ object TimelineOrderer {
         for (n in nodes) {
             val core = hangulCore(n.normalizedText.ifBlank { n.sourceText })
             val prep = Prepared(n, core, bigrams(core), qualityOf(n))
+            val isInformative = informative(n.normalizedText)
 
             var dupIdx = -1
-            val start = max(0, kept.size - windowSize)
+            val effectiveWindow = if (isInformative) windowSize else min(windowSize, 16)
+            val start = max(0, kept.size - effectiveWindow)
             for (k in kept.size - 1 downTo start) {
                 val prev = kept[k]
                 if (prev.node.sentDate != n.sentDate) continue
-                if (!informative(n.normalizedText) || !informative(prev.node.normalizedText)) continue
+                // Never merge two bubbles captured in the exact same frame (legitimate repeated messages)
                 if (n.createdAtMs != null && n.createdAtMs == prev.node.createdAtMs) continue
                 if (n.replyToText.substringBefore("（") != prev.node.replyToText.substringBefore("（")) continue
                 val t1 = prev.node.sentTimeMin
@@ -996,6 +1092,20 @@ object TimelineOrderer {
 
                 val exactHash = prev.node.sourceHash.isNotEmpty() && prev.node.sourceHash == n.sourceHash
                 val exactCore = core.length >= 2 && core == prev.core
+                if (!isInformative || !informative(prev.node.normalizedText)) {
+                    // Never dedupe pure jamo / 1-letter reactions ("ㅋㅋㅋ", "ㅎㅎ", "ㅠㅠ", "오").
+                    // For short real words (2..4 Hangul syllables, e.g. "안농", "웅웅", "잘자"),
+                    // only collapse cross-frame duplicates (both timestamps known & different frames)
+                    // with exact text/hash and compatible sentTimeMin.
+                    val hasRealWord = letterCount(n.normalizedText) >= 2 && letterCount(prev.node.normalizedText) >= 2
+                    val distinctFrames = n.createdAtMs != null && prev.node.createdAtMs != null && n.createdAtMs != prev.node.createdAtMs
+                    if (hasRealWord && distinctFrames && (exactHash || exactCore) && (t1 != null || t2 != null)) {
+                        dupIdx = k
+                        break
+                    }
+                    continue
+                }
+
                 val fuzzyCore = !exactHash && !exactCore && core.length >= 6 && prev.core.length >= 6 &&
                     fuzzyCoreSimilarity(core, prep.bi, prev.core, prev.bi) >= 0.82
 

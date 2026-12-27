@@ -40,7 +40,9 @@
             android:name=".ProjectionGrantActivity"
             android:excludeFromRecents="true"
             android:exported="false"
+            android:launchMode="singleInstance"
             android:noHistory="true"
+            android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service

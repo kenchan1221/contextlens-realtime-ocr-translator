@@ -28,9 +28,13 @@ import com.contextlens.translator.nlp.ScreenTimelineNode
 import com.contextlens.translator.nlp.ScrollDirection
 import com.contextlens.translator.nlp.TimelineOrderer
 import com.contextlens.translator.nlp.TrackObservation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -93,6 +97,7 @@ class TranslationCoordinator(
     private val json = Json { ignoreUnknownKeys = true }
     private val prettyJson = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
     private val sessionMutex = Mutex()
+    private val inFlightTranslations = ConcurrentHashMap<String, CompletableDeferred<TranslationResult?>>()
     private val persistMutex = Mutex()
 
     private data class LastFrame(val sessionId: Long, val savedAt: Long, val centers: Map<Long, Int>)
@@ -123,6 +128,7 @@ class TranslationCoordinator(
 
     fun resetScrollAnchor() {
         lastFrame = null
+        upwardBridge = null
         bubbleTracker.reset()
     }
 
@@ -153,6 +159,8 @@ class TranslationCoordinator(
                     val matched = all.firstOrNull { s ->
                         if (s.artistKey == SessionEntity.UNCLASSIFIED_KEY) return@firstOrNull false
                         if (ArtistNormalizer.isMatch(key, s.artistKey)) return@firstOrNull true
+                        if (ArtistNormalizer.isMatch(key, ArtistNormalizer.normalizeKey(s.displayName))) return@firstOrNull true
+                        if (ArtistNormalizer.isMatch(key, ArtistNormalizer.normalizeKey(s.title))) return@firstOrNull true
                         decodeAliases(s.aliasesJson).any { alias -> ArtistNormalizer.isMatch(key, alias) }
                     }
                     if (matched != null) {
@@ -214,6 +222,51 @@ class TranslationCoordinator(
     fun observePendingMessages(sessionId: Long): Flow<List<MessageEntity>> =
         db.messageDao().observePendingMessages(sessionId)
 
+    /**
+     * Strictly resolves the active chatroom session for [rawArtistTitle] without ever falling back
+     * to another chatroom's session. Protects against both user-renamed rooms (`displayName` /
+     * `title` / `aliasesJson`) and idol Bubble nickname changes (via visible [sampleTexts] overlap).
+     */
+    suspend fun findSessionForChatroom(
+        rawArtistTitle: String,
+        sampleTexts: List<String> = emptyList(),
+    ): SessionEntity? {
+        val key = ArtistNormalizer.normalizeKey(rawArtistTitle)
+        if (key.isNotBlank()) {
+            db.sessionDao().findByArtistKey(key)?.let { return it }
+            val all = db.sessionDao().all()
+            val byName = all.firstOrNull { s ->
+                if (s.artistKey == SessionEntity.UNCLASSIFIED_KEY) return@firstOrNull false
+                if (ArtistNormalizer.isMatch(key, s.artistKey)) return@firstOrNull true
+                if (ArtistNormalizer.isMatch(key, ArtistNormalizer.normalizeKey(s.displayName))) return@firstOrNull true
+                if (ArtistNormalizer.isMatch(key, ArtistNormalizer.normalizeKey(s.title))) return@firstOrNull true
+                decodeAliases(s.aliasesJson).any { alias -> ArtistNormalizer.isMatch(key, alias) }
+            }
+            if (byName != null) return byName
+        }
+        val cleanSamples = sampleTexts.map { it.trim() }.filter { it.length >= 2 }.distinct().take(12)
+        if (cleanSamples.isNotEmpty()) {
+            val matchedSid = db.messageDao().findSessionIdBySourceTexts(cleanSamples)
+            if (matchedSid != null) {
+                val s = db.sessionDao().findById(matchedSid)
+                if (s != null && s.artistKey != SessionEntity.UNCLASSIFIED_KEY) return s
+            }
+        }
+        return null
+    }
+
+    suspend fun countPendingForSession(sessionId: Long): Int =
+        db.messageDao().allPendingAsc(sessionId).size
+
+    /** Returns the number of uncalibrated (pending) messages strictly for the current chatroom. */
+    suspend fun countPendingForArtist(
+        rawArtistTitle: String,
+        sampleTexts: List<String> = emptyList(),
+    ): Int {
+        val session = findSessionForChatroom(rawArtistTitle, sampleTexts) ?: return 0
+        return db.messageDao().allPendingAsc(session.id).size
+    }
+
     /** Manually confirms the date ("YYYY-MM-DD") of a pending batch and inserts it into the official timeline. */
     suspend fun assignPendingBatchDate(sessionId: Long, batchId: Long, targetDate: String): Int =
         assignPendingBatchesDate(sessionId, listOf(batchId), targetDate)
@@ -246,18 +299,24 @@ class TranslationCoordinator(
         dateDividers: List<Pair<Int, String>> = emptyList(),
         baselineVerifiedIds: Set<Long> = emptySet(),
         frameTimeMs: Long = System.currentTimeMillis(),
+        isAtChatBottom: Boolean = false,
     ): BurstIngestOutcome {
         if (bubbles.isEmpty() && dateDividers.isEmpty()) {
             return BurstIngestOutcome(-1L, "", 0, 0, 0, false)
         }
-        val unclippedCount = bubbles.count { !it.clippedTop && !it.clippedBottom }
+        // Skip standalone fan quote-card bubbles that are already attached as `replyToText` on
+        // the following artist reply bubble, preventing duplicate `sent_time: null` rows in Room.
+        val linkedQuoteTexts = bubbles.mapNotNull { it.replyToText.takeIf(String::isNotBlank) }.toHashSet()
+        val dedupedQuoteBubbles = bubbles.filterNot { b -> b.isQuoteCard && b.ocrText in linkedQuoteTexts }
+
+        val unclippedCount = dedupedQuoteBubbles.count { !it.clippedTop && !it.clippedBottom }
         val filteredBubbles = if (unclippedCount >= 2) {
-            bubbles.filter { b ->
+            dedupedQuoteBubbles.filter { b ->
                 val edgeClipped = (b.clippedTop || b.clippedBottom) && b.bbox.h < 320
                 !edgeClipped
             }
         } else {
-            bubbles
+            dedupedQuoteBubbles
         }
         if (filteredBubbles.isEmpty() && dateDividers.isEmpty()) {
             return BurstIngestOutcome(-1L, "", 0, 0, 0, false)
@@ -275,6 +334,20 @@ class TranslationCoordinator(
         var prevSource = ""
 
         for (b in filteredBubbles) {
+            if (b.isMediaAnchor) {
+                normalizedMap[b.id] = b.ocrText
+                normalizedReplyMap[b.id] = ""
+                results[b.id] = TranslationResult(
+                    id = b.id,
+                    source = b.ocrText,
+                    translation = b.ocrText,
+                    routeTier = RouteTier.LITE,
+                    modelUsed = "media_anchor",
+                    latencyMs = 0L,
+                    fromCache = true,
+                )
+                continue
+            }
             val normRes = normalizer.normalize(b.ocrText, enabled = settings.enableNormalization)
             val normReply = if (b.replyToText.isNotBlank()) {
                 normalizer.normalize(b.replyToText, enabled = settings.enableNormalization).normalized
@@ -323,6 +396,7 @@ class TranslationCoordinator(
             glossaryId = pack.id,
             allowBlankTranslation = true,
             baselineVerifiedIds = baselineVerifiedIds,
+            isAtChatBottom = isAtChatBottom,
         )
         return BurstIngestOutcome(
             sessionId = sessionId,
@@ -632,11 +706,16 @@ class TranslationCoordinator(
 
     suspend fun deleteRoom(sessionId: Long) {
         sessionMutex.withLock {
-            db.messageDao().deleteBySession(sessionId)
-            db.sessionDao().deleteById(sessionId)
-            if (activeSessionId == sessionId) {
-                activeSessionId = -1L
-                activeArtistName = ""
+            persistMutex.withLock {
+                db.withTransaction {
+                    db.messageDao().deleteBySession(sessionId)
+                    db.sessionDao().deleteById(sessionId)
+                }
+                if (activeSessionId == sessionId) {
+                    activeSessionId = -1L
+                    activeArtistName = ""
+                }
+                resetScrollAnchor()
             }
         }
     }
@@ -645,83 +724,86 @@ class TranslationCoordinator(
         if (sourceSessionId == targetSessionId) return
         sessionMutex.withLock {
             persistMutex.withLock {
-                val src = db.sessionDao().findById(sourceSessionId) ?: return
-                val dst = db.sessionDao().findById(targetSessionId) ?: return
+                db.withTransaction {
+                    val src = db.sessionDao().findById(sourceSessionId) ?: return@withTransaction
+                    val dst = db.sessionDao().findById(targetSessionId) ?: return@withTransaction
 
-                // 1. Merge verified official messages
-                val srcVerified = db.messageDao().allVerifiedAsc(sourceSessionId)
-                val dstVerified = db.messageDao().allVerifiedAsc(targetSessionId)
-                val seen = hashSetOf<String>()
-                fun dedupeKey(m: MessageEntity): String = if (TimelineOrderer.informative(m.normalizedText)) {
-                    "${m.sourceHash}|${m.sentDate.orEmpty()}|${m.sentTimeMin ?: -1}"
-                } else {
-                    "row:${m.id}"
-                }
-                val combined = mutableListOf<MessageEntity>()
-                for (m in dstVerified) {
-                    if (seen.add(dedupeKey(m))) combined.add(m) else db.messageDao().deleteById(m.id)
-                }
-                for (m in srcVerified) {
-                    if (seen.add(dedupeKey(m))) combined.add(m) else db.messageDao().deleteById(m.id)
-                }
-                val zone = ZoneId.systemDefault()
-                combined.sortWith(
-                    compareBy<MessageEntity>(
-                        { m ->
-                            val d = m.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-                            val t = m.sentTimeMin
-                            if (d != null && t != null && t in 0..1439) {
-                                LocalDateTime.of(d, LocalTime.of(t / 60, t % 60)).atZone(zone).toInstant().toEpochMilli()
-                            } else if (d != null) {
-                                LocalDateTime.of(d, LocalTime.NOON).atZone(zone).toInstant().toEpochMilli()
-                            } else {
-                                m.createdAtMs
-                            }
-                        },
-                        { it.createdAtMs },
-                        { it.orderRank },
-                        { it.id },
+                    // 1. Merge verified official messages
+                    val srcVerified = db.messageDao().allVerifiedAsc(sourceSessionId)
+                    val dstVerified = db.messageDao().allVerifiedAsc(targetSessionId)
+                    val seen = hashSetOf<String>()
+                    fun dedupeKey(m: MessageEntity): String = if (TimelineOrderer.informative(m.normalizedText)) {
+                        "${m.sourceHash}|${m.sentDate.orEmpty()}|${m.sentTimeMin ?: -1}"
+                    } else {
+                        "row:${m.id}"
+                    }
+                    val combined = mutableListOf<MessageEntity>()
+                    for (m in dstVerified) {
+                        if (seen.add(dedupeKey(m))) combined.add(m) else db.messageDao().deleteById(m.id)
+                    }
+                    for (m in srcVerified) {
+                        if (seen.add(dedupeKey(m))) combined.add(m) else db.messageDao().deleteById(m.id)
+                    }
+                    val zone = ZoneId.systemDefault()
+                    combined.sortWith(
+                        compareBy<MessageEntity>(
+                            { m ->
+                                val d = m.sentDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                                val t = m.sentTimeMin
+                                if (d != null && t != null && t in 0..1439) {
+                                    LocalDateTime.of(d, LocalTime.of(t / 60, t % 60)).atZone(zone).toInstant().toEpochMilli()
+                                } else if (d != null) {
+                                    LocalDateTime.of(d, LocalTime.NOON).atZone(zone).toInstant().toEpochMilli()
+                                } else {
+                                    m.createdAtMs
+                                }
+                            },
+                            { it.createdAtMs },
+                            { it.orderRank },
+                            { it.id },
+                        )
                     )
-                )
-                combined.forEachIndexed { idx, m ->
-                    val newRank = (idx + 1) * TimelineOrderer.RANK_STEP
-                    if (m.sessionId != targetSessionId) {
-                        db.messageDao().moveToSessionWithRank(m.id, targetSessionId, newRank)
-                    } else if (m.orderRank != newRank) {
-                        db.messageDao().updateRank(m.id, newRank)
-                    }
-                }
-
-                // 2. Move pending batches without losing their grouping (avoid batchId collisions)
-                val srcPending = db.messageDao().allPendingAsc(sourceSessionId)
-                if (srcPending.isNotEmpty()) {
-                    val dstBatchIds = db.messageDao().allPendingAsc(targetSessionId)
-                        .mapNotNull { it.pendingBatchId }.toHashSet()
-                    var nextId = maxOf(System.currentTimeMillis(), db.messageDao().maxPendingBatchId() + 1L)
-                    val remap = hashMapOf<Long, Long>()
-                    for (m in srcPending) {
-                        val oldBid = m.pendingBatchId ?: continue
-                        val newBid = remap.getOrPut(oldBid) {
-                            if (oldBid !in dstBatchIds) oldBid else nextId++
+                    combined.forEachIndexed { idx, m ->
+                        val newRank = (idx + 1) * TimelineOrderer.RANK_STEP
+                        if (m.sessionId != targetSessionId) {
+                            db.messageDao().moveToSessionWithRank(m.id, targetSessionId, newRank)
+                        } else if (m.orderRank != newRank) {
+                            db.messageDao().updateRank(m.id, newRank)
                         }
-                        db.messageDao().movePendingToSession(m.id, targetSessionId, newBid, m.orderRank)
+                    }
+
+                    // 2. Move pending batches without losing their grouping (avoid batchId collisions)
+                    val srcPending = db.messageDao().allPendingAsc(sourceSessionId)
+                    if (srcPending.isNotEmpty()) {
+                        val dstBatchIds = db.messageDao().allPendingAsc(targetSessionId)
+                            .mapNotNull { it.pendingBatchId }.toHashSet()
+                        var nextId = maxOf(System.currentTimeMillis(), db.messageDao().maxPendingBatchId() + 1L)
+                        val remap = hashMapOf<Long, Long>()
+                        for (m in srcPending) {
+                            val oldBid = m.pendingBatchId ?: continue
+                            val newBid = remap.getOrPut(oldBid) {
+                                if (oldBid !in dstBatchIds) oldBid else nextId++
+                            }
+                            db.messageDao().movePendingToSession(m.id, targetSessionId, newBid, m.orderRank)
+                        }
+                    }
+
+                    val aliases = LinkedHashSet<String>()
+                    aliases.addAll(decodeAliases(dst.aliasesJson))
+                    aliases.addAll(decodeAliases(src.aliasesJson))
+                    if (src.artistKey != SessionEntity.UNCLASSIFIED_KEY && src.artistKey != dst.artistKey && src.artistKey.isNotBlank()) {
+                        aliases.add(src.artistKey)
+                    }
+                    aliases.remove(dst.artistKey)
+                    val now = maxOf(System.currentTimeMillis(), src.updatedAtMs, dst.updatedAtMs)
+                    db.sessionDao().updateAliases(targetSessionId, json.encodeToString(aliases.toList()), now)
+                    db.sessionDao().deleteById(sourceSessionId)
+                    if (activeSessionId == sourceSessionId || activeSessionId == targetSessionId) {
+                        activeSessionId = targetSessionId
+                        activeArtistName = dst.effectiveName
                     }
                 }
-
-                val aliases = LinkedHashSet<String>()
-                aliases.addAll(decodeAliases(dst.aliasesJson))
-                aliases.addAll(decodeAliases(src.aliasesJson))
-                if (src.artistKey != SessionEntity.UNCLASSIFIED_KEY && src.artistKey != dst.artistKey && src.artistKey.isNotBlank()) {
-                    aliases.add(src.artistKey)
-                }
-                aliases.remove(dst.artistKey)
-                val now = maxOf(System.currentTimeMillis(), src.updatedAtMs, dst.updatedAtMs)
-                db.sessionDao().updateAliases(targetSessionId, json.encodeToString(aliases.toList()), now)
-                db.sessionDao().deleteById(sourceSessionId)
-                if (activeSessionId == sourceSessionId || activeSessionId == targetSessionId) {
-                    activeSessionId = targetSessionId
-                    activeArtistName = dst.effectiveName
-                }
+                resetScrollAnchor()
             }
         }
     }
@@ -732,10 +814,15 @@ class TranslationCoordinator(
 
     suspend fun clearHistory() {
         sessionMutex.withLock {
-            db.messageDao().clearAll()
-            db.sessionDao().clearAll()
-            activeSessionId = -1L
-            activeArtistName = ""
+            persistMutex.withLock {
+                db.withTransaction {
+                    db.messageDao().clearAll()
+                    db.sessionDao().clearAll()
+                }
+                activeSessionId = -1L
+                activeArtistName = ""
+                resetScrollAnchor()
+            }
         }
     }
 
@@ -779,6 +866,7 @@ class TranslationCoordinator(
         rawArtistTitle: String = "",
         dateDividers: List<Pair<Int, String>> = emptyList(),
         @Suppress("UNUSED_PARAMETER") scrollDir: ScrollDirection = ScrollDirection.NONE,
+        isAtChatBottom: Boolean = false,
         onProgress: (suspend (Map<String, TranslationResult>, Map<String, String>) -> Unit)? = null,
     ): BatchOutcome {
         if (bubbles.isEmpty()) {
@@ -795,6 +883,7 @@ class TranslationCoordinator(
         val cacheKeys = linkedMapOf<String, String>()
         val pending = mutableListOf<Pair<String, TranslationRequestItem>>()
         val pendingDedupe = linkedMapOf<String, MutableList<String>>()
+        val awaitingInFlight = linkedMapOf<String, Pair<CompletableDeferred<TranslationResult?>, MutableList<String>>>()
         var cacheHits = 0
         var charsSaved = 0
         var prevSource = ""
@@ -803,6 +892,20 @@ class TranslationCoordinator(
         val normalizedReplyMap = mutableMapOf<String, String>()
 
         for (b in bubbles) {
+            if (b.isMediaAnchor) {
+                normalizedMap[b.id] = b.ocrText
+                normalizedReplyMap[b.id] = ""
+                results[b.id] = TranslationResult(
+                    id = b.id,
+                    source = b.ocrText,
+                    translation = b.ocrText,
+                    routeTier = RouteTier.LITE,
+                    modelUsed = "media_anchor",
+                    latencyMs = 0L,
+                    fromCache = true,
+                )
+                continue
+            }
             val normRes = normalizer.normalize(b.ocrText, enabled = settings.enableNormalization)
             val normReply = if (b.replyToText.isNotBlank()) {
                 normalizer.normalize(b.replyToText, enabled = settings.enableNormalization).normalized
@@ -838,6 +941,13 @@ class TranslationCoordinator(
                 }
             }
 
+            // Coalesce with any already in-flight scroll-prefetch translation for this exact keyHash
+            val existingFlight = inFlightTranslations[keyHash]
+            if (existingFlight != null) {
+                awaitingInFlight.getOrPut(keyHash) { existingFlight to mutableListOf() }.second.add(b.id)
+                continue
+            }
+
             val group = pendingDedupe[keyHash]
             if (group != null) {
                 group.add(b.id)
@@ -858,9 +968,10 @@ class TranslationCoordinator(
             )
         }
 
-        if (pending.isEmpty()) {
+        if (pending.isEmpty() && awaitingInFlight.isEmpty()) {
             val stats = persistScreenTimeline(
-                sessionId, bubbles, results, normalizedMap, normalizedReplyMap, dateDividers, now, pack.id
+                sessionId, bubbles, results, normalizedMap, normalizedReplyMap, dateDividers, now, pack.id,
+                isAtChatBottom = isAtChatBottom,
             )
             return BatchOutcome(
                 results, cacheKeys, cacheHits, false, null, 0L, charsSaved,
@@ -872,84 +983,152 @@ class TranslationCoordinator(
             onProgress(results.toMap(), cacheKeys.toMap())
         }
 
-        // Sliding window uses ONLY verified official messages of this artist + currently visible cached turns
-        val excludeSet = pending.map { it.second.normalizedText }.toSet()
-        val recentDesc = db.messageDao().recentWindowDesc(sessionId, settings.contextWindowSize)
-        val contextTurns = recentDesc.asReversed()
-            .filter { it.normalizedText !in excludeSet }
-            .map { ContextTurn(text = it.normalizedText, replyTo = it.replyToText) }
-            .toMutableList()
-        for (b in bubbles) {
-            val nt = normalizedMap[b.id].orEmpty()
-            if (nt.isNotBlank() && nt !in excludeSet && contextTurns.none { it.text == nt }) {
-                contextTurns.add(ContextTurn(nt, b.replyToText))
-            }
-        }
-        val trimmedContext = contextTurns.takeLast(settings.contextWindowSize)
-
-        val reqItems = pending.map { it.second }
-        val reqIdToKey = pending.associate { (k, req) -> req.id to k }
-        val route = ModelRouter.route(reqItems, settings)
-        val apiResults = llmClient.translateBatch(
-            items = reqItems,
-            contextWindow = trimmedContext,
-            glossary = pack,
-            settings = settings,
-            route = route,
-            onPartial = if (onProgress != null) {
-                { tr ->
-                    val k = reqIdToKey[tr.id]
-                    val ids = if (k != null) pendingDedupe[k].orEmpty() else listOf(tr.id)
-                    synchronized(results) {
-                        for (bid in ids) results[bid] = tr.copy(id = bid)
-                    }
-                    onProgress(synchronized(results) { results.toMap() }, cacheKeys.toMap())
-                }
+        // Claim in-flight slots for our new pending items so concurrent calls coalesce cleanly
+        val ownedFlights = linkedMapOf<String, CompletableDeferred<TranslationResult?>>()
+        val activePending = mutableListOf<Pair<String, TranslationRequestItem>>()
+        for (pair in pending) {
+            val (keyHash, _) = pair
+            val def = CompletableDeferred<TranslationResult?>()
+            val raced = inFlightTranslations.putIfAbsent(keyHash, def)
+            if (raced != null) {
+                awaitingInFlight.getOrPut(keyHash) { raced to mutableListOf() }
+                    .second.addAll(pendingDedupe[keyHash].orEmpty())
             } else {
-                null
-            },
-        )
-        val apiById = apiResults.associateBy { it.id }
-        val latency = apiResults.firstOrNull()?.latencyMs ?: 0L
+                ownedFlights[keyHash] = def
+                activePending.add(pair)
+            }
+        }
 
-        val saveNow = System.currentTimeMillis()
-        for ((keyHash, req) in pending) {
-            val tr = apiById[req.id] ?: continue
-            if (settings.enableHashCache) {
-                db.cacheDao().upsert(
-                    TranslationCacheEntity(
-                        keyHash = keyHash,
-                        profileFingerprint = profileFp,
-                        sourceText = req.originalText,
-                        replyToText = req.replyToText,
-                        translation = tr.translation,
-                        toneNote = tr.toneNote,
-                        slangNotesJson = json.encodeToString(tr.slangNotes),
-                        routeTier = route.tier.wireName,
-                        modelUsed = route.model,
-                        hitCount = 0,
-                        createdAtMs = saveNow,
-                        lastUsedMs = saveNow,
-                    )
+        var route: RouteDecision? = null
+        var latency = 0L
+        var apiCalled = false
+        var persistedStats = PersistStats(0, 0, 0, false)
+        var didPersist = false
+
+        try {
+            if (activePending.isNotEmpty()) {
+                // Sliding window uses ONLY verified official messages of this artist + currently visible cached turns
+                val excludeSet = activePending.map { it.second.normalizedText }.toSet()
+                val recentDesc = db.messageDao().recentWindowDesc(sessionId, settings.contextWindowSize)
+                val contextTurns = recentDesc.asReversed()
+                    .filter { it.normalizedText !in excludeSet && !isMediaAnchorLabel(it.normalizedText) }
+                    .map { ContextTurn(text = it.normalizedText, replyTo = it.replyToText) }
+                    .toMutableList()
+                for (b in bubbles) {
+                    if (b.isMediaAnchor) continue
+                    val nt = normalizedMap[b.id].orEmpty()
+                    if (nt.isNotBlank() && nt !in excludeSet && !isMediaAnchorLabel(nt) && contextTurns.none { it.text == nt }) {
+                        contextTurns.add(ContextTurn(nt, b.replyToText))
+                    }
+                }
+                val trimmedContext = contextTurns.takeLast(settings.contextWindowSize)
+
+                val reqItems = activePending.map { it.second }
+                val reqIdToKey = activePending.associate { (k, req) -> req.id to k }
+                val chosenRoute = ModelRouter.route(reqItems, settings)
+                route = chosenRoute
+                apiCalled = true
+                val apiResults = llmClient.translateBatch(
+                    items = reqItems,
+                    contextWindow = trimmedContext,
+                    glossary = pack,
+                    settings = settings,
+                    route = chosenRoute,
+                    onPartial = if (onProgress != null) {
+                        { tr ->
+                            val k = reqIdToKey[tr.id]
+                            val ids = if (k != null) pendingDedupe[k].orEmpty() else listOf(tr.id)
+                            synchronized(results) {
+                                for (bid in ids) results[bid] = tr.copy(id = bid)
+                            }
+                            onProgress(synchronized(results) { results.toMap() }, cacheKeys.toMap())
+                        }
+                    } else {
+                        null
+                    },
                 )
+                val apiById = apiResults.associateBy { it.id }
+                latency = apiResults.firstOrNull()?.latencyMs ?: 0L
+
+                val saveNow = System.currentTimeMillis()
+                withContext(NonCancellable) {
+                    for ((keyHash, req) in activePending) {
+                        val tr = apiById[req.id]
+                        ownedFlights.remove(keyHash)?.complete(tr)
+                        inFlightTranslations.remove(keyHash)
+                        if (tr == null) continue
+                        if (settings.enableHashCache) {
+                            db.cacheDao().upsert(
+                                TranslationCacheEntity(
+                                    keyHash = keyHash,
+                                    profileFingerprint = profileFp,
+                                    sourceText = req.originalText,
+                                    replyToText = req.replyToText,
+                                    translation = tr.translation,
+                                    toneNote = tr.toneNote,
+                                    slangNotesJson = json.encodeToString(tr.slangNotes),
+                                    routeTier = chosenRoute.tier.wireName,
+                                    modelUsed = chosenRoute.model,
+                                    hitCount = 0,
+                                    createdAtMs = saveNow,
+                                    lastUsedMs = saveNow,
+                                )
+                            )
+                        }
+                        synchronized(results) {
+                            for (bid in pendingDedupe[keyHash].orEmpty()) {
+                                results[bid] = tr.copy(id = bid)
+                            }
+                        }
+                    }
+                    if (settings.enableHashCache) {
+                        db.cacheDao().trimTo(MAX_CACHE_ENTRIES)
+                    }
+                }
             }
-            for (bid in pendingDedupe[keyHash].orEmpty()) {
-                results[bid] = tr.copy(id = bid)
+
+            // Collect any translations that were already in-flight from background scroll prefetch
+            for ((_, pair) in awaitingInFlight) {
+                val (deferred, bubbleIds) = pair
+                val tr = runCatching { deferred.await() }.getOrNull() ?: continue
+                synchronized(results) {
+                    for (bid in bubbleIds) {
+                        results[bid] = tr.copy(id = bid, fromCache = true)
+                    }
+                }
+                cacheHits += bubbleIds.size
+                onProgress?.invoke(synchronized(results) { results.toMap() }, cacheKeys.toMap())
             }
-        }
-        if (settings.enableHashCache) {
-            db.cacheDao().trimTo(MAX_CACHE_ENTRIES)
+        } finally {
+            for ((keyHash, def) in ownedFlights) {
+                if (!def.isCompleted) def.complete(null)
+                inFlightTranslations.remove(keyHash, def)
+            }
+            // Guarantee that any translations already rendered on screen (including partial SSE
+            // streams right before the user switches back to ContextLens) are persisted to Room!
+            val snapshotResults = synchronized(results) { results.toMap() }
+            if (snapshotResults.isNotEmpty()) {
+                withContext(NonCancellable) {
+                    val saveNow = System.currentTimeMillis()
+                    persistedStats = persistScreenTimeline(
+                        sessionId, bubbles, snapshotResults, normalizedMap, normalizedReplyMap, dateDividers, saveNow, pack.id,
+                        isAtChatBottom = isAtChatBottom,
+                    )
+                    didPersist = true
+                }
+            }
         }
 
-        val stats = persistScreenTimeline(
-            sessionId, bubbles, results, normalizedMap, normalizedReplyMap, dateDividers, saveNow, pack.id
+        val stats = if (didPersist) persistedStats else persistScreenTimeline(
+            sessionId, bubbles, results, normalizedMap, normalizedReplyMap, dateDividers, System.currentTimeMillis(), pack.id,
+            isAtChatBottom = isAtChatBottom,
         )
 
         return BatchOutcome(
             byBubbleId = results,
             cacheKeyByBubbleId = cacheKeys,
             cacheHits = cacheHits,
-            apiCalled = true,
+            apiCalled = apiCalled,
             route = route,
             latencyMs = latency,
             charsSaved = charsSaved,
@@ -960,12 +1139,147 @@ class TranslationCoordinator(
         )
     }
 
+    /**
+     * Background scroll-time prefetch for normal A1 mode:
+     * 1. Always ingests visible bubbles & date dividers into the Room timeline (~3ms) so scrolling
+     *    never misses date boundaries.
+     * 2. When `allowTranslate` is true (slow reading scroll), pre-translates uncached, non-in-flight
+     *    bubbles into the SQLite cache in parallel so stopping after 200ms renders instantaneously.
+     */
+    suspend fun prefetchScreen(
+        bubbles: List<DetectedBubble>,
+        settings: RuntimeSettings,
+        rawArtistTitle: String = "",
+        dateDividers: List<Pair<Int, String>> = emptyList(),
+        allowTranslate: Boolean = true,
+        isAtChatBottom: Boolean = false,
+    ): Int {
+        if (bubbles.isEmpty() && dateDividers.isEmpty()) return 0
+
+        // Step 1: Always record timeline & date dividers cheaply (zero network wait)
+        ingestBurstScreen(
+            bubbles = bubbles,
+            settings = settings,
+            rawArtistTitle = rawArtistTitle,
+            dateDividers = dateDividers,
+            isAtChatBottom = isAtChatBottom,
+        )
+
+        if (!allowTranslate || !settings.hasAnyApiKey || bubbles.isEmpty()) return 0
+
+        val pack = glossaryEngine.currentPack()
+        val normalizer = glossaryEngine.normalizer()
+        val profileFp = glossaryEngine.fingerprint(settings)
+        val (sessionId, _) = resolveArtistSession(rawArtistTitle, pack.id)
+
+        val toTranslate = mutableListOf<Pair<String, TranslationRequestItem>>()
+        val claimedFlights = linkedMapOf<String, CompletableDeferred<TranslationResult?>>()
+        var prevSource = ""
+
+        for (b in bubbles) {
+            if (b.isMediaAnchor) continue
+            val normRes = normalizer.normalize(b.ocrText, enabled = settings.enableNormalization)
+            val normReply = if (b.replyToText.isNotBlank()) {
+                normalizer.normalize(b.replyToText, enabled = settings.enableNormalization).normalized
+            } else {
+                ""
+            }
+            val keyHash = buildCacheKey(profileFp, normRes.normalized, normReply, prevSource)
+            prevSource = normRes.normalized
+
+            if (keyHash in claimedFlights) continue
+            if (settings.enableHashCache && db.cacheDao().get(keyHash) != null) continue
+
+            val def = CompletableDeferred<TranslationResult?>()
+            if (inFlightTranslations.putIfAbsent(keyHash, def) != null) continue
+            claimedFlights[keyHash] = def
+
+            val matched = glossaryEngine.matchTerms(b.ocrText, normRes.normalized, b.replyToText, normReply)
+            toTranslate.add(
+                keyHash to TranslationRequestItem(
+                    id = b.id,
+                    originalText = b.ocrText,
+                    normalizedText = normRes.normalized.ifBlank { b.ocrText },
+                    replyToText = normReply,
+                    toneCues = normRes.toneCues,
+                    matchedTerms = matched,
+                )
+            )
+        }
+
+        if (toTranslate.isEmpty()) return 0
+
+        var translatedCount = 0
+        try {
+            val excludeSet = toTranslate.map { it.second.normalizedText }.toSet()
+            val recentDesc = db.messageDao().recentWindowDesc(sessionId, settings.contextWindowSize)
+            val contextTurns = recentDesc.asReversed()
+                .filter { it.normalizedText !in excludeSet && !isMediaAnchorLabel(it.normalizedText) }
+                .map { ContextTurn(text = it.normalizedText, replyTo = it.replyToText) }
+                .takeLast(settings.contextWindowSize)
+
+            val reqItems = toTranslate.map { it.second }
+            val route = ModelRouter.route(reqItems, settings)
+            val apiResults = llmClient.translateBatch(
+                items = reqItems,
+                contextWindow = contextTurns,
+                glossary = pack,
+                settings = settings,
+                route = route,
+            )
+            val apiById = apiResults.associateBy { it.id }
+            val saveNow = System.currentTimeMillis()
+
+            for ((keyHash, req) in toTranslate) {
+                val tr = apiById[req.id]
+                if (tr != null && settings.enableHashCache) {
+                    db.cacheDao().upsert(
+                        TranslationCacheEntity(
+                            keyHash = keyHash,
+                            profileFingerprint = profileFp,
+                            sourceText = req.originalText,
+                            replyToText = req.replyToText,
+                            translation = tr.translation,
+                            toneNote = tr.toneNote,
+                            slangNotesJson = json.encodeToString(tr.slangNotes),
+                            routeTier = route.tier.wireName,
+                            modelUsed = route.model,
+                            hitCount = 0,
+                            createdAtMs = saveNow,
+                            lastUsedMs = saveNow,
+                        )
+                    )
+                    translatedCount++
+                }
+                claimedFlights.remove(keyHash)?.complete(tr)
+                inFlightTranslations.remove(keyHash)
+            }
+            if (translatedCount > 0 && settings.enableHashCache) {
+                db.cacheDao().trimTo(MAX_CACHE_ENTRIES)
+            }
+            if (translatedCount > 0) {
+                DiagnosticLog.log("PREFETCH", "sid=$sessionId pre-translated=$translatedCount model=${route.model}")
+            }
+        } catch (e: Exception) {
+            DiagnosticLog.log("PREFETCH", "err=${e.message?.take(120)}")
+        } finally {
+            for ((keyHash, def) in claimedFlights) {
+                if (!def.isCompleted) def.complete(null)
+                inFlightTranslations.remove(keyHash, def)
+            }
+        }
+        return translatedCount
+    }
+
     private data class PersistStats(
         val verifiedInserted: Int,
         val pendingInserted: Int,
         val healed: Int,
         val hitBaselineAnchor: Boolean,
     )
+
+    private fun isMediaAnchorLabel(text: String): Boolean =
+        text == "[貼圖]" || text == "[圖片/媒體]" || text == "[語音訊息]"
 
     private suspend fun persistScreenTimeline(
         sessionId: Long,
@@ -978,6 +1292,7 @@ class TranslationCoordinator(
         glossaryId: String,
         allowBlankTranslation: Boolean = false,
         baselineVerifiedIds: Set<Long> = emptySet(),
+        isAtChatBottom: Boolean = false,
     ): PersistStats = writeTimeline {
         val quoteTransByReplyId = hashMapOf<String, String>()
         val pairedQuoteIds = hashSetOf<String>()
@@ -1054,7 +1369,7 @@ class TranslationCoordinator(
 
         val nextBatchId = maxOf(saveNow, db.messageDao().maxPendingBatchId() + 1L)
         val previous = lastFrame?.takeIf { it.sessionId == sessionId && saveNow - it.savedAt in 0..3_000L }
-        val plan = TimelineOrderer.planStrict(
+        var plan = TimelineOrderer.planStrict(
             verified = verified,
             pendingByBatch = pendingByBatch,
             screen = screenNodes,
@@ -1063,6 +1378,31 @@ class TranslationCoordinator(
             previousCenters = previous?.centers.orEmpty(),
             trackedLinks = trackRes.linkedRowIds,
         )
+        if (plan.verifiedMatched.isEmpty() && plan.verifiedInserted.isEmpty() && plan.pendingBatches.isNotEmpty()) {
+            val nowDt = java.time.LocalDateTime.now()
+            val todayIso = nowDt.toLocalDate().toString()
+            val nowMin = nowDt.hour * 60 + nowDt.minute
+            val inferredToday = TimelineOrderer.inferTodayLiveBottomDate(
+                verified = verified,
+                screen = screenNodes,
+                dateDividers = dateDividers,
+                isAtChatBottom = isAtChatBottom,
+                todayIso = todayIso,
+                nowTimeMin = nowMin,
+            )
+            if (inferredToday != null) {
+                plan = TimelineOrderer.planStrict(
+                    verified = verified,
+                    pendingByBatch = pendingByBatch,
+                    screen = screenNodes,
+                    dateDividers = listOf((Int.MIN_VALUE / 2) to inferredToday),
+                    nextNewBatchId = nextBatchId,
+                    previousCenters = previous?.centers.orEmpty(),
+                    trackedLinks = trackRes.linkedRowIds,
+                )
+                DiagnosticLog.log("TIMELINE", "sid=$sessionId today-live-bottom anchor -> $inferredToday (now=${ArtistNormalizer.formatTimeMin(nowMin)})")
+            }
+        }
         DiagnosticLog.log(
             "TIMELINE",
             "sid=$sessionId ver=${verified.size} pendBatches=${pendingByBatch.size} divs=$dateDividers " +
@@ -1292,11 +1632,15 @@ class TranslationCoordinator(
             }
             if (bridge != null) {
                 val ceilingDt = runCatching { LocalDate.parse(bridge.ceilingDate) }.getOrNull()
+                // Allow adjacent days (gapDays == 1) unconditionally and multi-day artist gaps
+                // (gapDays in 2..14, e.g. artist did not message on 12/17 between 12/16 and 12/18)
+                // provided the continuous upward bridge chain passes monotonic timestamp consistency
+                // (no midnight wrap-around).
                 val lowerMatch = sortedDivs.firstOrNull { (_, ds) ->
                     val dLower = runCatching { LocalDate.parse(ds) }.getOrNull()
                     if (dLower == null || ceilingDt == null || !dLower.isBefore(ceilingDt)) return@firstOrNull false
                     val gapDays = java.time.temporal.ChronoUnit.DAYS.between(dLower, ceilingDt)
-                    gapDays in 1L..3L
+                    gapDays in 1L..14L
                 }
                 if (lowerMatch != null) {
                     val targetDate = lowerMatch.second
@@ -1308,7 +1652,25 @@ class TranslationCoordinator(
                             val rows = db.messageDao().pendingByBatchAsc(sessionId, bid)
                             if (rows.isEmpty()) null else bid to rows
                         }
+                    val targetEarliestMin = if (gapDays > 1L) {
+                        db.messageDao().allVerifiedAsc(sessionId)
+                            .filter { it.sentDate == targetDate }
+                            .mapNotNull { it.sentTimeMin }
+                            .minOrNull()
+                    } else {
+                        null
+                    }
+                    val chainFirstMin = candidateBatches
+                        .asSequence()
+                        .flatMap { (_, rows) -> rows.asSequence() }
+                        .mapNotNull { it.sentTimeMin }
+                        .firstOrNull()
+                    val fitsAfterTargetStart = gapDays == 1L ||
+                        targetEarliestMin == null ||
+                        chainFirstMin == null ||
+                        chainFirstMin >= targetEarliestMin - 15
                     val ok = candidateBatches.isNotEmpty() &&
+                        fitsAfterTargetStart &&
                         isBridgeChainConsistent(candidateBatches, targetDate, isAdjacentDay = (gapDays == 1L))
                     if (ok) {
                         val promotedIds = mutableListOf<Long>()
@@ -1359,6 +1721,56 @@ class TranslationCoordinator(
                             "BRIDGE_DB_PROMO",
                             "sid=$sessionId $nextDay->$ds batches=$promotedIds healed=$healed",
                         )
+                    }
+                }
+
+                // Newest-date tail promotion: when the user starts at the bottom of a chatroom
+                // (no date divider visible yet) and scrolls UP until hitting the newest day's
+                // date divider D (e.g. 2026-12-24), earlier unconstrained pending batches from
+                // the same scroll session belong to D if their timestamps are monotonically
+                // consistent with D (no midnight wrap-around) and no verified date newer than D exists.
+                val newestDivDate = sortedDivs.maxOf { it.second }
+                val verifiedNow = db.messageDao().allVerifiedAsc(sessionId)
+                val maxVerifiedDate: String? = verifiedNow
+                    .mapNotNull { it.sentDate?.takeIf(String::isNotBlank) }
+                    .maxOrNull()
+                if (maxVerifiedDate == null || newestDivDate >= maxVerifiedDate) {
+                    val minTimeOnNewest = verifiedNow
+                        .filter { it.sentDate == newestDivDate }
+                        .mapNotNull { it.sentTimeMin }
+                        .minOrNull()
+                    val tailCandidates = remainingPending.entries
+                        .filter { (bid, rows) ->
+                            bid !in alreadyPromoted &&
+                                bid !in aboveBatches &&
+                                rows.isNotEmpty() &&
+                                rows.all { it.pendingBeforeDate == null } &&
+                                rows.maxOf { it.createdAtMs }.let { saveNow - it in 0..45_000L }
+                        }
+                        // Scrolling UP captures newest messages first (smaller batchId) and earlier
+                        // messages later (larger batchId), so chronological order is descending batchId.
+                        .sortedByDescending { it.key }
+                        .map { it.key to it.value }
+
+                    if (tailCandidates.isNotEmpty()) {
+                        val firstTailTime = tailCandidates
+                            .asSequence()
+                            .flatMap { (_, rows) -> rows.asSequence() }
+                            .mapNotNull { it.sentTimeMin }
+                            .firstOrNull()
+                        val afterEarliestOnDay = minTimeOnNewest == null || firstTailTime == null || firstTailTime >= minTimeOnNewest - 15
+                        if (afterEarliestOnDay && isBridgeChainConsistent(tailCandidates, newestDivDate, isAdjacentDay = false)) {
+                            val promotedIds = mutableListOf<Long>()
+                            for ((bid, _) in tailCandidates) {
+                                healed += joinBatchLocked(sessionId, bid, newestDivDate)
+                                alreadyPromoted.add(bid)
+                                promotedIds.add(bid)
+                            }
+                            DiagnosticLog.log(
+                                "TAIL_PROMO",
+                                "sid=$sessionId ->$newestDivDate batches=$promotedIds healed=$healed",
+                            )
+                        }
                     }
                 }
             }

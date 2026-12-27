@@ -78,12 +78,13 @@ class BubbleTracker(
         var bestReply: String,
     )
 
+    private val lock = Any()
     private var currentSessionId: Long = -1L
     private var lastFrameMs: Long = 0L
     private var nextTrackId: Long = 1L
     private val tracks = mutableListOf<TrackState>()
 
-    fun reset() {
+    fun reset() = synchronized(lock) {
         currentSessionId = -1L
         lastFrameMs = 0L
         tracks.clear()
@@ -93,9 +94,9 @@ class BubbleTracker(
         sessionId: Long,
         nowMs: Long,
         observations: List<TrackObservation>,
-    ): TrackFrameResult {
+    ): TrackFrameResult = synchronized(lock) {
         if (observations.isEmpty()) {
-            return TrackFrameResult(LongArray(0), emptyMap(), emptyList(), emptyList(), null)
+            return@synchronized TrackFrameResult(LongArray(0), emptyMap(), emptyList(), emptyList(), null)
         }
         if (sessionId != currentSessionId || nowMs - lastFrameMs !in 0..maxFrameGapMs) {
             tracks.clear()
@@ -179,7 +180,7 @@ class BubbleTracker(
             }
         }
 
-        return TrackFrameResult(
+        TrackFrameResult(
             trackIds = trackIds,
             linkedRowIds = linkedRowIds,
             consensus = consensus,
@@ -194,8 +195,8 @@ class BubbleTracker(
         rowIds: LongArray,
         persistedSources: List<String>,
         persistedNormalized: List<String>,
-    ) {
-        if (trackIds.isEmpty()) return
+    ) = synchronized(lock) {
+        if (trackIds.isEmpty()) return@synchronized
         val byTrackId = tracks.associateBy { it.trackId }
         val count = min(trackIds.size, rowIds.size)
         for (i in 0 until count) {

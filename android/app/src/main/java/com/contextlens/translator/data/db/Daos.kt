@@ -113,6 +113,12 @@ interface MessageDao {
     suspend fun allOrderedAsc(sessionId: Long): List<MessageEntity>
 
     @Query(
+        "SELECT sessionId FROM messages WHERE sourceText IN (:texts) " +
+            "GROUP BY sessionId ORDER BY COUNT(*) DESC, MAX(createdAtMs) DESC LIMIT 1"
+    )
+    suspend fun findSessionIdBySourceTexts(texts: List<String>): Long?
+
+    @Query(
         "SELECT * FROM messages WHERE sessionId = :sessionId AND pendingBatchId IS NULL " +
             "AND sourceText LIKE '%' || :snippet || '%' " +
             "ORDER BY orderRank DESC, id DESC LIMIT 1"

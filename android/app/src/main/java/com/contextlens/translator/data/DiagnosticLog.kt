@@ -1,7 +1,7 @@
 package com.contextlens.translator.data
 
 import java.io.File
-import java.time.LocalTime
+import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
 /**
@@ -10,7 +10,7 @@ import java.time.format.DateTimeFormatter
  */
 object DiagnosticLog {
     private const val MAX_FILE_BYTES = 10L * 1024L * 1024L // 10 MB safety ceiling
-    private val TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
+    private val TIME_FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss.SSS")
     private val lock = Any()
     private val memoryLines = ArrayList<String>(256)
     @Volatile
@@ -36,7 +36,7 @@ object DiagnosticLog {
     }
 
     fun log(tag: String, message: String) {
-        val ts = LocalTime.now().format(TIME_FMT)
+        val ts = LocalDateTime.now().format(TIME_FMT)
         val line = "[$ts][$tag] $message"
         synchronized(lock) {
             val f = logFile

@@ -248,6 +248,7 @@ data class DetectedBubble(
     val replyToText: String = "",
     val isQuoteCard: Boolean = false,
     val quoteHeaderText: String = "",
+    val isMediaAnchor: Boolean = false,
     val sentTimeMin: Int? = null, // 0..1439 parsed from HH:mm beside bubble
     val sentDate: String? = null, // "YYYY-MM-DD" propagated from on-screen date divider
 ) {
@@ -306,6 +307,7 @@ data class PlacedBubble(
     val fromCache: Boolean = false,
     val emojiPixels: List<IntArray> = emptyList(),
     val emojiSizes: List<Pair<Int, Int>> = emptyList(),
+    val highlightText: String = "",
 )
 
 data class RuntimeSettings(
@@ -327,11 +329,14 @@ data class RuntimeSettings(
     val requireHangul: Boolean = true,
     val recordIncludeOverlays: Boolean = false,
     val preventAccidentalDismiss: Boolean = false,
+    val autoScrollStopAtTop: Boolean = false,
     val contextWindowSize: Int = 14,
     val displayMode: OverlayDisplayMode = OverlayDisplayMode.OVERLAY,
     val activeGlossaryId: String = "korean_casual_v1",
     val boundAppPackages: List<String> = emptyList(),
     val autoWakeEnabled: Boolean = true,
+    val uiLanguage: String = "zh-TW",
+    val themeMode: String = "system", // system | light | dark
 ) {
     /** Returns the single user-selected active API profile (never silently falls back to another key). */
     fun activeProfile(): ApiKeyProfile? {

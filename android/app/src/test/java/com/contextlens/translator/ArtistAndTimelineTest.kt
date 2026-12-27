@@ -790,4 +790,170 @@ class ArtistAndTimelineTest {
         assertEquals("2026-12-20", plan.batchesToPromote.single().resolvedDate)
         assertTrue(plan.pendingBatches.isEmpty())
     }
+
+    @Test
+    fun duplicateDetectorCollapsesShortCrossFrameDuplicatesButPreservesSameFrameRepeats() {
+        val nodes = listOf(
+            // Two identical short messages captured in the SAME frame (createdAtMs = 1000L) -> keep BOTH
+            DedupeCandidate(1L, "h1", "웅웅", "웅웅", "", "", "2026-12-20", true, 22 * 60 + 10, createdAtMs = 1000L),
+            DedupeCandidate(2L, "h1", "웅웅", "웅웅", "", "", "2026-12-20", true, 22 * 60 + 10, createdAtMs = 1000L),
+            // Duplicate of a short message from a DIFFERENT frame (one with null time, one with time) -> drop id=3
+            DedupeCandidate(3L, "h2", "안농", "안농", "", "", "2026-12-20", true, null, createdAtMs = 2000L),
+            DedupeCandidate(4L, "h2", "안농", "안농", "", "哈囉", "2026-12-20", true, 22 * 60 + 37, createdAtMs = 3000L),
+        )
+        val dups = TimelineOrderer.findDuplicateMessageIds(nodes)
+        assertEquals(listOf(3L), dups)
+    }
+
+    @Test
+    fun todayLiveBottomRuleOnlyAnchorsWhenAlreadyVerifiedTodayAndAtBottom() {
+        val today = "2026-12-26"
+        val yesterday = "2026-12-25"
+        val verifiedToday = listOf(
+            ex(1L, "새벽 인사", 1000.0, today, true, 1 * 60),
+        )
+        val verifiedYesterday = listOf(
+            ex(1L, "어제 마지막 인사", 1000.0, yesterday, true, 23 * 60 + 30),
+        )
+        val screen = listOf(
+            sc(0, "아침에 일어났어", 400, 10 * 60 + 50),
+            sc(1, "밥 먹었어?", 560, 10 * 60 + 51),
+        )
+        // 1. Live bottom + already verified today 01:00 + screen 10:50..10:51 <= now 11:05 -> anchored to today!
+        assertEquals(
+            today,
+            TimelineOrderer.inferTodayLiveBottomDate(verifiedToday, screen, emptyList(), isAtChatBottom = true, todayIso = today, nowTimeMin = 11 * 60 + 5),
+        )
+        // 2. Scrolled up (not at bottom) -> MUST return null
+        assertNull(
+            TimelineOrderer.inferTodayLiveBottomDate(verifiedToday, screen, emptyList(), isAtChatBottom = false, todayIso = today, nowTimeMin = 11 * 60 + 5),
+        )
+        // 3. Latest verified is yesterday (no today divider seen yet) -> MUST return null
+        assertNull(
+            TimelineOrderer.inferTodayLiveBottomDate(verifiedYesterday, screen, emptyList(), isAtChatBottom = true, todayIso = today, nowTimeMin = 11 * 60 + 5),
+        )
+        // 4. Screen timestamp after current clock (e.g. 10:51 when now is 09:00) -> MUST return null
+        assertNull(
+            TimelineOrderer.inferTodayLiveBottomDate(verifiedToday, screen, emptyList(), isAtChatBottom = true, todayIso = today, nowTimeMin = 9 * 60),
+        )
+    }
+
+    @Test
+    fun shortTrackedMessagesPromotePendingBatchWhenDateDividerAppears() {
+        // Real bug from 2026-12-26 log: pending batch starts with short (<5 letter) phrases
+        // "뭐행", "비 시러", "비그치면" followed by longer messages. When scrolling up reveals the
+        // 2026-12-16 date divider right above them with tracked frame links, the entire pending
+        // batch must promote instead of being orphaned!
+        val batch = listOf(
+            ex(1L, "뭐행", 1000.0, timeMin = 22 * 60 + 37),
+            ex(2L, "비 시러", 2000.0, timeMin = 22 * 60 + 38),
+            ex(3L, "비그치면", 3000.0, timeMin = 22 * 60 + 39),
+            ex(4L, "추우니까 따뜻하게 입고 다녀", 4000.0, timeMin = 22 * 60 + 52),
+        )
+        val screen = listOf(
+            sc(0, "안농", 1190, 22 * 60 + 37),
+            sc(1, "뭐행", 1508, 22 * 60 + 37),
+            sc(2, "비 시러", 1814, 22 * 60 + 38),
+            sc(3, "비그치면", 2036, null),
+        )
+        val plan = TimelineOrderer.planStrict(
+            verified = emptyList(),
+            pendingByBatch = mapOf(99L to batch),
+            screen = screen,
+            dateDividers = listOf(995 to "2026-12-16"),
+            nextNewBatchId = 100L,
+            trackedLinks = mapOf(1 to 1L, 2 to 2L, 3 to 3L),
+        )
+        assertEquals(1, plan.batchesToPromote.size)
+        assertEquals(99L, plan.batchesToPromote.single().batchId)
+        assertEquals("2026-12-16", plan.batchesToPromote.single().resolvedDate)
+        assertTrue(plan.pendingBatches.isEmpty())
+    }
+
+    @Test
+    fun crossDateLeadingUnanchoredMessageDoesNotWedgeInsideNewerDay() {
+        val verified = listOf(
+            ex(1L, "아침 인사 먼저 했어", 1000.0, "2026-12-20", true, 8 * 60),
+            ex(2L, "오늘 점심 뭐 먹을까", 2000.0, "2026-12-20", true, 9 * 60),
+        )
+        // Screen has a 12-19 divider + unanchored 12-19 message above a 12-20 divider + anchored 12-20 09:00 message
+        val screen = listOf(
+            sc(0, "어제 밤 마지막 인사야", 200, 23 * 60 + 50),
+            sc(1, "오늘 점심 뭐 먹을까", 500, 9 * 60),
+        )
+        val plan = TimelineOrderer.planStrict(
+            verified = verified,
+            pendingByBatch = emptyMap(),
+            screen = screen,
+            dateDividers = listOf(100 to "2026-12-19", 350 to "2026-12-20"),
+            nextNewBatchId = 200L,
+        )
+        val ins = plan.verifiedInserted.single()
+        assertEquals("2026-12-19", ins.sentDate)
+        // Must be placed BEFORE 12-20 08:00 (orderRank < 1000.0), NOT wedged between 1000.0 and 2000.0!
+        assertTrue("Expected 12-19 message rank < 1000.0, got ${ins.orderRank}", ins.orderRank < 1000.0)
+    }
+
+    @Test
+    fun untrackedShortBubblesBelowConfirmedDateDividerMatchExistingInsteadOfDuplicating() {
+        val verified = listOf(
+            ex(1L, "안농", 1000.0, "2026-12-16", true, 22 * 60 + 37),
+            ex(2L, "뭐행", 2000.0, "2026-12-16", true, 22 * 60 + 37),
+            ex(3L, "비 시러", 3000.0, "2026-12-16", true, 22 * 60 + 38),
+            ex(4L, "비그치면", 4000.0, "2026-12-16", true, 22 * 60 + 39),
+        )
+        val screen = listOf(
+            sc(0, "안농", 753, 22 * 60 + 37),
+            sc(1, "뭐행", 819, 22 * 60 + 37),
+            sc(2, "비 시러", 885, 22 * 60 + 38),
+            sc(3, "비그치면", 932, 22 * 60 + 39),
+        )
+        val plan = TimelineOrderer.planStrict(
+            verified = verified,
+            pendingByBatch = emptyMap(),
+            screen = screen,
+            dateDividers = listOf(480 to "2026-12-16"),
+            nextNewBatchId = 300L,
+        )
+        assertEquals(listOf(1L, 2L, 3L, 4L), plan.verifiedMatched.map { it.existingId })
+        assertTrue("Expected zero duplicate verified inserts, got ${plan.verifiedInserted}", plan.verifiedInserted.isEmpty())
+    }
+
+    @Test
+    fun partialMotionTrackingDoesNotBlockUnlinkedBubbleFromMatchingItsOwnPreviousRow() {
+        val verified = listOf(
+            ex(10L, "자자", 1000.0, "2026-12-27", true, 10 * 60 + 12),
+            ex(11L, "오늘은", 2000.0, "2026-12-27", true, 10 * 60 + 12),
+            ex(12L, "아주아주", 3000.0, "2026-12-27", true, 10 * 60 + 12),
+            ex(13L, "멋진 밴드선생님들과", 4000.0, "2026-12-27", true, 10 * 60 + 12),
+            ex(14L, "멋진 무대를", 5000.0, "2026-12-27", true, 10 * 60 + 12),
+            ex(15L, "해보도록하겠습니다", 6000.0, "2026-12-27", true, 10 * 60 + 12),
+            ex(16L, "홧팅!", 7000.0, "2026-12-27", true, 10 * 60 + 12),
+        )
+        val screen = listOf(
+            sc(0, "자자", 468, 10 * 60 + 12),
+            sc(1, "오늘은", 690, 10 * 60 + 12),
+            sc(2, "아주아주", 912, 10 * 60 + 12),
+            sc(3, "멋진 밴드선생님들과", 1134, 10 * 60 + 12),
+            sc(4, "멋진 무대를", 1356, 10 * 60 + 12),
+            sc(5, "해보도록하겠습니다", 1578, 10 * 60 + 12),
+            sc(6, "홧팅!", 1800, 10 * 60 + 12),
+        )
+        val previousCenters = mapOf(
+            10L to 629, 11L to 851, 12L to 1073, 13L to 1295, 14L to 1517, 15L to 1680, 16L to 1902,
+        )
+        // Simulate bubble 5 missing tracker tolerance (only 0,1,2,3,4,6 linked)
+        val trackedLinks = mapOf(0 to 10L, 1 to 11L, 2 to 12L, 3 to 13L, 4 to 14L, 6 to 16L)
+        val plan = TimelineOrderer.planStrict(
+            verified = verified,
+            pendingByBatch = emptyMap(),
+            screen = screen,
+            dateDividers = emptyList(),
+            nextNewBatchId = 301L,
+            previousCenters = previousCenters,
+            trackedLinks = trackedLinks,
+        )
+        assertEquals(listOf(10L, 11L, 12L, 13L, 14L, 15L, 16L), plan.verifiedMatched.map { it.existingId })
+        assertTrue("Expected zero duplicate verified inserts, got ${plan.verifiedInserted}", plan.verifiedInserted.isEmpty())
+    }
 }

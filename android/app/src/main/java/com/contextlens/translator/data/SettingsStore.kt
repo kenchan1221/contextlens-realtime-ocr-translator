@@ -111,6 +111,7 @@ class SettingsStore(context: Context) {
             requireHangul = prefs.getBoolean("require_hangul", true),
             recordIncludeOverlays = prefs.getBoolean("record_include_overlays", false),
             preventAccidentalDismiss = prefs.getBoolean("prevent_accidental_dismiss", false),
+            autoScrollStopAtTop = prefs.getBoolean("auto_scroll_stop_at_top", false),
             contextWindowSize = prefs.getInt("context_window_size", 14),
             displayMode = runCatching {
                 OverlayDisplayMode.valueOf(prefs.getString("display_mode", OverlayDisplayMode.OVERLAY.name) ?: OverlayDisplayMode.OVERLAY.name)
@@ -122,6 +123,8 @@ class SettingsStore(context: Context) {
                 .filter { it.isNotEmpty() }
                 .distinct(),
             autoWakeEnabled = prefs.getBoolean("auto_wake_enabled", true),
+            uiLanguage = prefs.getString("ui_language", "zh-TW") ?: "zh-TW",
+            themeMode = prefs.getString("theme_mode", "system") ?: "system",
         )
     }
 
@@ -143,7 +146,7 @@ class SettingsStore(context: Context) {
         val serialized = json.encodeToString(ListSerializer(ApiKeyProfile.serializer()), cleanedProfiles)
         securePrefs.edit()
             .putString("api_profiles_json", serialized)
-            .putString("deepseek_api_key", active?.apiKey ?: settings.apiKey.trim())
+            .putString("deepseek_api_key", active?.apiKey.orEmpty())
             .apply()
         val effort = settings.strongReasoningEffort.trim().lowercase().takeIf { it in VALID_EFFORTS } ?: "none"
         prefs.edit()
@@ -164,11 +167,14 @@ class SettingsStore(context: Context) {
             .putBoolean("require_hangul", settings.requireHangul)
             .putBoolean("record_include_overlays", settings.recordIncludeOverlays)
             .putBoolean("prevent_accidental_dismiss", settings.preventAccidentalDismiss)
+            .putBoolean("auto_scroll_stop_at_top", settings.autoScrollStopAtTop)
             .putInt("context_window_size", settings.contextWindowSize.coerceIn(2, 30))
             .putString("display_mode", settings.displayMode.name)
             .putString("active_glossary_id", settings.activeGlossaryId)
             .putString("bound_app_packages", settings.boundAppPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString("\n"))
             .putBoolean("auto_wake_enabled", settings.autoWakeEnabled)
+            .putString("ui_language", settings.uiLanguage.trim().ifEmpty { "zh-TW" })
+            .putString("theme_mode", settings.themeMode.trim().ifEmpty { "system" })
             .apply()
     }
 

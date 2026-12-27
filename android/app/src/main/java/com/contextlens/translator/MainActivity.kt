@@ -93,6 +93,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -132,6 +133,9 @@ import com.contextlens.translator.data.db.MessageEntity
 import com.contextlens.translator.data.db.RoomSummary
 import com.contextlens.translator.nlp.ArtistNormalizer
 import com.contextlens.translator.service.TranslatorOverlayService
+import com.contextlens.translator.ui.AppLang
+import com.contextlens.translator.ui.AppStrings
+import com.contextlens.translator.ui.LocalAppStrings
 import com.contextlens.translator.ui.theme.ContextLensTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -148,9 +152,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val app = application as ContextLensApp
         setContent {
-            ContextLensTheme {
-                ContextLensRoot(app = app)
-            }
+            ContextLensRoot(app = app)
         }
     }
 }
@@ -293,18 +295,17 @@ private fun ContextLensRoot(app: ContextLensApp) {
         }
     }
 
+    val str = remember(settings.uiLanguage) { AppStrings.forCode(settings.uiLanguage) }
+
+    ContextLensTheme(themeMode = settings.themeMode) {
+    CompositionLocalProvider(LocalAppStrings provides str) {
     if (showConsent) {
         AlertDialog(
             onDismissRequest = { showConsent = false },
-            title = { Text("隱私與使用告知") },
+            title = { Text(str.consentTitle) },
             text = {
                 Text(
-                    "ContextLens 使用 Android 官方 MediaProjection 在記憶體內擷取畫面，" +
-                        "並由本機 ML Kit 進行離線韓／中文 OCR。\n\n" +
-                        "• 不會儲存截圖至相簿，亦不上傳任何圖片或語音。\n" +
-                        "• 辨識出的純文字與近期對話脈絡會傳送至你設定的 DeepSeek API（預設 deepseek-flash）。\n" +
-                        "• 翻譯結果與快取僅存於本機 SQLite，可隨時一鍵清除。\n" +
-                        "• 請勿散播受版權保護的付費內容。",
+                    str.consentBody,
                     fontSize = 13.5.sp,
                 )
             },
@@ -313,10 +314,10 @@ private fun ContextLensRoot(app: ContextLensApp) {
                     app.settingsStore.setAcceptedConsent(true)
                     showConsent = false
                     onStartClicked()
-                }) { Text("同意並繼續") }
+                }) { Text(str.consentAgree) }
             },
             dismissButton = {
-                TextButton(onClick = { showConsent = false }) { Text("取消") }
+                TextButton(onClick = { showConsent = false }) { Text(str.cancel) }
             },
         )
     }
@@ -327,7 +328,7 @@ private fun ContextLensRoot(app: ContextLensApp) {
                 title = {
                     Column {
                         Text("ContextLens", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        Text("語境感知 AI 螢幕翻譯（純文字模式）", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(str.appSubtitle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
@@ -335,10 +336,10 @@ private fun ContextLensRoot(app: ContextLensApp) {
         },
         bottomBar = {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
-                NavigationBarItem(selected = tab == 0, onClick = { tab = 0; canOverlay = Settings.canDrawOverlays(ctx); canNotify = hasNotificationPermission(ctx) }, icon = { Icon(Icons.Default.Home, null) }, label = { Text("主頁") })
-                NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Book, null) }, label = { Text("詞彙庫") })
-                NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Icon(Icons.Default.History, null) }, label = { Text("紀錄") })
-                NavigationBarItem(selected = tab == 3, onClick = { tab = 3; scope.launch { cacheCount = app.coordinator.cacheCount() } }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text("設定") })
+                NavigationBarItem(selected = tab == 0, onClick = { tab = 0; canOverlay = Settings.canDrawOverlays(ctx); canNotify = hasNotificationPermission(ctx) }, icon = { Icon(Icons.Default.Home, null) }, label = { Text(str.tabHome) })
+                NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Icon(Icons.Default.Book, null) }, label = { Text(str.tabGlossary) })
+                NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Icon(Icons.Default.History, null) }, label = { Text(str.tabHistory) })
+                NavigationBarItem(selected = tab == 3, onClick = { tab = 3; scope.launch { cacheCount = app.coordinator.cacheCount() } }, icon = { Icon(Icons.Default.Settings, null) }, label = { Text(str.tabSettings) })
             }
         },
     ) { innerPadding ->
@@ -437,36 +438,68 @@ private fun ContextLensRoot(app: ContextLensApp) {
                         settings = updated
                         app.settingsStore.save(updated)
                         notifyServiceReload()
+                        val act = updated.activeProfile()
+                        DiagnosticLog.log(
+                            "SETTINGS",
+                            "save provider=${act?.providerId ?: "-"} model=${act?.model ?: updated.standardModel} lang=${updated.targetLanguage} ctx=${updated.contextWindowSize} route=${updated.enableModelRouting} norm=${updated.enableNormalization} cache=${updated.enableHashCache} hangul=${updated.requireHangul} antiDismiss=${updated.preventAccidentalDismiss} recOverlay=${updated.recordIncludeOverlays} autoWake=${updated.autoWakeEnabled} bound=${updated.boundAppPackages.size}",
+                        )
                         Toast.makeText(ctx, "設定已儲存並套用", Toast.LENGTH_SHORT).show()
                     },
-                    onClearCache = {
+                    onSaveSilent = { updated ->
+                        settings = updated
+                        app.settingsStore.save(updated)
+                        notifyServiceReload()
+                        val act = updated.activeProfile()
+                        DiagnosticLog.log(
+                            "SETTINGS",
+                            "autoSave provider=${act?.providerId ?: "-"} model=${act?.model ?: updated.standardModel} ctx=${updated.contextWindowSize} route=${updated.enableModelRouting} norm=${updated.enableNormalization} cache=${updated.enableHashCache} hangul=${updated.requireHangul} antiDismiss=${updated.preventAccidentalDismiss} recOverlay=${updated.recordIncludeOverlays} effort=${updated.strongReasoningEffort}",
+                        )
+                    },
+                    onExportLog = {
                         scope.launch {
-                            app.coordinator.clearCache()
-                            cacheCount = app.coordinator.cacheCount()
-                            Toast.makeText(ctx, "已清除 SQLite 翻譯快取", Toast.LENGTH_SHORT).show()
+                            val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                            val fileName = "contextlens_debug_$stamp.log"
+                            saveJsonToDownloads(ctx, fileName, DiagnosticLog.dump())
+                                .onSuccess { path ->
+                                    Toast.makeText(ctx, "已匯出全部診斷 Log：$path", Toast.LENGTH_LONG).show()
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(ctx, "匯出 Log 失敗：${err.message}", Toast.LENGTH_LONG).show()
+                                }
                         }
                     },
-                    onClearLog = {
-                        DiagnosticLog.clear()
-                        Toast.makeText(ctx, "已清除全部診斷 Log", Toast.LENGTH_SHORT).show()
-                    },
-                    onClearExportedJson = {
+                    onClearSelectedData = { clearLog, clearExports, clearCache, clearHistory ->
                         scope.launch {
-                            val res = clearExportedJsonInDownloads(ctx)
-                            res.onSuccess { n ->
-                                Toast.makeText(
-                                    ctx,
-                                    if (n > 0) "已清除 Download/ContextLens 內 $n 個匯出檔" else "Download/ContextLens 目前沒有可清除的匯出檔",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                            }.onFailure {
-                                Toast.makeText(ctx, "清除失敗：${it.message}", Toast.LENGTH_LONG).show()
+                            val cleared = mutableListOf<String>()
+                            if (clearLog) {
+                                DiagnosticLog.clear()
+                                cleared.add("Log")
                             }
+                            if (clearExports) {
+                                val deletedFiles = clearExportedJsonInDownloads(ctx).getOrDefault(0)
+                                cleared.add("$deletedFiles 個匯出檔")
+                            }
+                            if (clearCache) {
+                                app.coordinator.clearCache()
+                                cacheCount = app.coordinator.cacheCount()
+                                cleared.add("翻譯快取")
+                            }
+                            if (clearHistory) {
+                                app.coordinator.clearHistory()
+                                cleared.add("全部聊天室紀錄")
+                            }
+                            Toast.makeText(
+                                ctx,
+                                if (cleared.isNotEmpty()) "已清除：${cleared.joinToString("、")}" else "未勾選任何清除項目",
+                                Toast.LENGTH_LONG,
+                            ).show()
                         }
                     },
                 )
             }
         }
+    }
+    }
     }
 }
 
@@ -537,6 +570,7 @@ private fun HomeTab(
     onGrantNotify: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val str = LocalAppStrings.current
     var showAppPicker by remember { mutableStateOf(false) }
 
     Column(
@@ -558,18 +592,18 @@ private fun HomeTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("⚡ 綁定 App 自動喚醒（免授權框）", fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
+                    Text(str.autoWakeTitle, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
                     Switch(checked = autoWakeEnabled, onCheckedChange = onToggleAutoWake)
                 }
                 val ready = a11yConnected && autoWakeEnabled && boundAppPackages.isNotEmpty() && canOverlay && hasApiKey
                 Text(
                     text = when {
-                        ready -> "✓ 已就緒（已綁定 ${boundAppPackages.size} 個 App）：平時免開 ContextLens，點通知進目標 App 即自動翻譯，離開自動休眠。"
-                        !a11yConnected -> "只需開啟一次「無障礙權限」並勾選要綁定的 App（如 Bubble、WhatsApp），以後點通知進去直接開始翻譯，不再跳錄製確認框。"
-                        boundAppPackages.isEmpty() -> "無障礙權限已開啟 ✓，請點下方「選擇綁定 App」勾選你要自動翻譯的 App。"
-                        !canOverlay -> "請先授權「顯示在其他應用程式上層」。"
-                        !hasApiKey -> "請先至「設定」填入 API Key。"
-                        else -> "已暫停自動喚醒，打開上方開關即可恢復。"
+                        ready -> str.autoWakeReady(boundAppPackages.size)
+                        !a11yConnected -> str.autoWakeNeedA11y
+                        boundAppPackages.isEmpty() -> str.autoWakeNeedBound
+                        !canOverlay -> str.autoWakeNeedOverlay
+                        !hasApiKey -> str.autoWakeNeedKey
+                        else -> str.autoWakePaused
                     },
                     fontSize = 12.sp,
                     color = if (ready) Color(0xFF5CE1A0) else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -582,21 +616,21 @@ private fun HomeTab(
                         onClick = { showAppPicker = true },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("綁定 App（${boundAppPackages.size}）", fontSize = 12.5.sp)
+                        Text(str.bindAppsBtn(boundAppPackages.size), fontSize = 12.5.sp)
                     }
                     if (!a11yConnected) {
                         Button(
                             onClick = onOpenAccessibilitySettings,
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("開啟無障礙權限", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(str.openA11yBtn, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                         }
                     } else {
                         OutlinedButton(
                             onClick = onOpenAccessibilitySettings,
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("✓ 無障礙已開啟", fontSize = 12.5.sp, color = Color(0xFF5CE1A0))
+                            Text(str.a11yEnabledBtn, fontSize = 12.5.sp, color = Color(0xFF5CE1A0))
                         }
                     }
                 }
@@ -611,14 +645,14 @@ private fun HomeTab(
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = when {
-                        isRunning && isBurstCapturing -> "● 純掃描記錄中（已收錄 $burstCapturedCount 則，不打 API）"
-                        isRunning && isScreenRecording -> "● 螢幕錄影中（存到「影片 / ContextLens」）"
-                        isRunning && bgTranslateTotal > 0 -> "⚡ 背景批次翻譯中（$bgTranslateDone / $bgTranslateTotal）"
-                        isRunning && isPaused -> "⏸ 已暫停（可於頂部通知點「開啟」）"
-                        isRunning && isKeyboardOpen -> "⌨ 鍵盤開啟中（點懸浮球「韓」翻回覆）"
-                        isRunning && isAccessibilityMode -> "● 無障礙自動翻譯待命／執行中"
-                        isRunning -> "● 螢幕錄製翻譯執行中"
-                        else -> "○ 手動螢幕錄製模式（極速純掃描／錄影專用）"
+                        isRunning && isBurstCapturing -> str.statusBurst(burstCapturedCount)
+                        isRunning && isScreenRecording -> str.statusRecording
+                        isRunning && bgTranslateTotal > 0 -> str.statusBgTranslate(bgTranslateDone, bgTranslateTotal)
+                        isRunning && isPaused -> str.statusPaused
+                        isRunning && isKeyboardOpen -> str.statusKeyboard
+                        isRunning && isAccessibilityMode -> str.statusA11yActive
+                        isRunning -> str.statusProjectionActive
+                        else -> str.statusManualIdle
                     },
                     color = when {
                         isRunning && isBurstCapturing -> Color(0xFF10B981)
@@ -635,14 +669,14 @@ private fun HomeTab(
                 Text(statusText, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface)
                 if (isRunning && activeArtistName.isNotBlank()) {
                     Text(
-                        "目前聊天室：$activeArtistName",
+                        str.currentRoom(activeArtistName),
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.secondary,
                     )
                 }
                 if (lastRoute.isNotBlank()) {
                     Text(
-                        "上次路由：$lastRoute" + if (lastLatencyMs > 0) " · ${lastLatencyMs}ms" else "",
+                        str.lastRoute(lastRoute) + if (lastLatencyMs > 0) " · ${lastLatencyMs}ms" else "",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -656,26 +690,26 @@ private fun HomeTab(
                 ) {
                     Icon(if (isRunning) Icons.Default.Stop else Icons.Default.PlayArrow, null)
                     Spacer(Modifier.width(8.dp))
-                    Text(if (isRunning) "停止翻譯服務" else "啟動自動翻譯", fontWeight = FontWeight.Bold)
+                    Text(if (isRunning) str.stopServiceBtn else str.startTranslateBtn, fontWeight = FontWeight.Bold)
                 }
                 if (isRunning && !isPaused) {
                     OutlinedButton(onClick = onToggleBurst, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (isBurstCapturing) "完成純掃描並開始背景批次翻譯" else "開啟「極速純掃描模式」（只記錄不即時翻譯）")
+                        Text(if (isBurstCapturing) str.stopBurstBtn else str.startBurstBtn)
                     }
                 }
                 if (!canOverlay) {
                     OutlinedButton(onClick = onGrantOverlay, modifier = Modifier.fillMaxWidth()) {
-                        Text("先授權「顯示在其他應用程式上層」")
+                        Text(str.grantOverlayBtn)
                     }
                 }
                 if (!canNotify) {
                     OutlinedButton(onClick = onGrantNotify, modifier = Modifier.fillMaxWidth()) {
-                        Text("先授權「通知權限」（顯示頂部暫停／結束開關）")
+                        Text(str.grantNotifyBtn)
                     }
                 }
                 if (!hasApiKey) {
                     Text(
-                        "尚未設定 DeepSeek API Key，請先至「設定」分頁填入。",
+                        str.missingApiKeyHint,
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -689,14 +723,14 @@ private fun HomeTab(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("本次階段效能統計", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text(str.perfTitle, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    StatCell("快取命中", "$cacheHits")
-                    StatCell("API 呼叫", "$apiCalls")
+                    StatCell(str.statCacheHits, "$cacheHits")
+                    StatCell(str.statApiCalls, "$apiCalls")
                     val total = cacheHits + apiCalls
                     val rate = if (total > 0) "${(cacheHits * 100) / total}%" else "—"
-                    StatCell("快取率", rate)
-                    StatCell("壓縮字元", "$charsSaved")
+                    StatCell(str.statCacheRate, rate)
+                    StatCell(str.statCharsSaved, "$charsSaved")
                 }
             }
         }
@@ -707,10 +741,10 @@ private fun HomeTab(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("懸浮球與鍵盤回覆手勢", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                Text("• 點一下懸浮球：展開浮動功能表（暫停／開啟翻譯、極速純掃描、錄影、韓文回覆助手、結束服務）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("• 錄影：只錄畫面、不錄音，存到手機「影片 / ContextLens」，不會上傳", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("• 開啟鍵盤時：自動暫停翻譯並收起覆蓋，懸浮球變紫色「韓」；點一下直接依上下文翻成親切自然韓文並自動複製，點鍵盤剪貼簿即可貼上", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(str.gestureGuideTitle, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Text(str.gestureGuide1, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(str.gestureGuide2, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(str.gestureGuide3, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("• 極速純掃描中：懸浮球變綠色計數，正常速度滑動不打 API，撞到上次紀錄時震動提示「✓」，再點一下立即背景大包裝翻譯", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("• 長按懸浮球／點擊氣泡：暫時偷看韓文原文", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -909,6 +943,7 @@ private fun GlossaryTab(
     onPackUpdated: (com.contextlens.translator.data.GlossaryPack) -> Unit,
 ) {
     val ctx = LocalContext.current
+    val str = LocalAppStrings.current
     val scope = rememberCoroutineScope()
     var url by remember { mutableStateOf(app.settingsStore.getLastGlossaryUrl()) }
     var newTerm by remember { mutableStateOf("") }
@@ -945,10 +980,10 @@ private fun GlossaryTab(
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("${pack.name}  v${pack.version}", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    Text("詞彙：${pack.terms.size} 條 · 正則標準化規則：${pack.regexRules.size} 條", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(str.glossarySummary(pack.terms.size, pack.regexRules.size), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/*")) }) {
-                            Text("匯入 JSON")
+                            Text(str.importJson)
                         }
                         OutlinedButton(onClick = {
                             val send = Intent(Intent.ACTION_SEND).apply {
@@ -956,13 +991,13 @@ private fun GlossaryTab(
                                 putExtra(Intent.EXTRA_SUBJECT, "${pack.id}.json")
                                 putExtra(Intent.EXTRA_TEXT, app.glossaryEngine.exportActiveJson())
                             }
-                            ctx.startActivity(Intent.createChooser(send, "分享詞彙庫 JSON"))
-                        }) { Text("匯出分享") }
+                            ctx.startActivity(Intent.createChooser(send, str.exportShare))
+                        }) { Text(str.exportShare) }
                     }
                     OutlinedTextField(
                         value = url,
                         onValueChange = { url = it },
-                        label = { Text("HTTPS 熱更新網址（選填）") },
+                        label = { Text(str.hotReloadUrlLabel) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -975,26 +1010,26 @@ private fun GlossaryTab(
                                 runCatching { app.glossaryEngine.fetchFromHttpsUrl(url) }
                                     .onSuccess {
                                         onPackUpdated(it)
-                                        Toast.makeText(ctx, "熱更新完成：${it.terms.size} 詞", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(ctx, "✓ ${it.terms.size}", Toast.LENGTH_SHORT).show()
                                     }
                                     .onFailure {
-                                        Toast.makeText(ctx, "更新失敗：${it.message}", Toast.LENGTH_LONG).show()
+                                        Toast.makeText(ctx, "${it.message}", Toast.LENGTH_LONG).show()
                                     }
                                 loadingUrl = false
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (loadingUrl) "下載中…" else "從網址熱更新詞彙庫") }
+                    ) { Text(if (loadingUrl) str.downloading else str.hotReloadBtn) }
                 }
             }
         }
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("新增自訂詞彙／暱稱", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    Text(str.addCustomTermTitle, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = newTerm, onValueChange = { newTerm = it }, label = { Text("韓文詞") }, singleLine = true, modifier = Modifier.weight(1f))
-                        OutlinedTextField(value = newMeaning, onValueChange = { newMeaning = it }, label = { Text("中文解釋") }, singleLine = true, modifier = Modifier.weight(1.4f))
+                        OutlinedTextField(value = newTerm, onValueChange = { newTerm = it }, label = { Text(str.sourceTermLabel) }, singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = newMeaning, onValueChange = { newMeaning = it }, label = { Text(str.meaningLabel) }, singleLine = true, modifier = Modifier.weight(1.4f))
                     }
                     Button(
                         enabled = newTerm.isNotBlank() && newMeaning.isNotBlank(),
@@ -1002,7 +1037,7 @@ private fun GlossaryTab(
                             onPackUpdated(app.glossaryEngine.upsertTerm(newTerm, newMeaning))
                             newTerm = ""; newMeaning = ""
                         },
-                    ) { Text("加入詞彙庫") }
+                    ) { Text(str.addToGlossaryBtn) }
                 }
             }
         }
@@ -1010,7 +1045,7 @@ private fun GlossaryTab(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                label = { Text("搜尋詞彙（共 ${entries.size} 條）") },
+                label = { Text(str.searchGlossaryLabel(entries.size)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1116,6 +1151,7 @@ private fun HistoryTab(
     onClearHistory: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val str = LocalAppStrings.current
     val scope = rememberCoroutineScope()
     val rooms by app.coordinator.observeRoomSummaries().collectAsState(initial = emptyList())
 
@@ -1127,6 +1163,10 @@ private fun HistoryTab(
     var deleteTarget by remember { mutableStateOf<RoomSummary?>(null) }
     var showClearAllConfirm by remember { mutableStateOf(false) }
 
+    /*
+     * Video import UI commented out — A1 Accessibility direct text-tree mode handles fast history
+     * ingestion natively without decoding/OCR-ing screen recordings.
+     *
     var importJob by remember { mutableStateOf<Job?>(null) }
     var importProgress by remember { mutableStateOf<VideoImportProgress?>(null) }
     val videoPickerLauncher = rememberLauncherForActivityResult(
@@ -1165,6 +1205,7 @@ private fun HistoryTab(
             }
         }
     }
+    */
 
     renameTarget?.let { target ->
         var text by remember(target.id) { mutableStateOf(target.effectiveName) }
@@ -1309,38 +1350,39 @@ private fun HistoryTab(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    "Artist 聊天室（${rooms.size}）",
+                    str.historyRoomsTitle(rooms.size),
                     fontWeight = FontWeight.Bold,
                     fontSize = 15.sp,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TextButton(
-                        enabled = importJob == null,
-                        onClick = { videoPickerLauncher.launch(arrayOf("video/*")) },
-                    ) {
-                        Text("匯入影片", fontSize = 12.sp)
-                    }
+                    // TextButton(
+                    //     enabled = importJob == null,
+                    //     onClick = { videoPickerLauncher.launch(arrayOf("video/*")) },
+                    // ) {
+                    //     Text("匯入影片", fontSize = 12.sp)
+                    // }
                     if (rooms.isNotEmpty()) {
                         TextButton(onClick = {
                             scope.launch {
                                 val (fileName, jsonText) = app.coordinator.exportAllRoomsJson()
                                 saveJsonToDownloads(ctx, fileName, jsonText)
                                     .onSuccess { path ->
-                                        Toast.makeText(ctx, "已儲存：$path", Toast.LENGTH_LONG).show()
+                                        Toast.makeText(ctx, "✓ $path", Toast.LENGTH_LONG).show()
                                     }
                                     .onFailure { err ->
-                                        Toast.makeText(ctx, "匯出失敗：${err.message}", Toast.LENGTH_LONG).show()
+                                        Toast.makeText(ctx, "${err.message}", Toast.LENGTH_LONG).show()
                                     }
                             }
                         }) {
-                            Text("匯出 JSON", fontSize = 12.sp)
+                            Text(str.exportJsonBtn, fontSize = 12.sp)
                         }
                         TextButton(onClick = { showClearAllConfirm = true }) {
-                            Text("清空全部", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                            Text(str.clearAllBtn, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
             }
+            /*
             importProgress?.let { prog ->
                 Spacer(Modifier.height(6.dp))
                 Card(
@@ -1380,6 +1422,7 @@ private fun HistoryTab(
                     }
                 }
             }
+            */
             Spacer(Modifier.height(6.dp))
             if (rooms.isEmpty()) {
                 Card(
@@ -1524,6 +1567,7 @@ private fun ArtistRoomDetail(
     BackHandler { onBack() }
 
     val ctx = LocalContext.current
+    val str = LocalAppStrings.current
     val scope = rememberCoroutineScope()
     val json = remember { Json { ignoreUnknownKeys = true } }
     var ascending by remember(room.id) { mutableStateOf(true) }
@@ -1850,23 +1894,6 @@ private fun ArtistRoomDetail(
                             }
                         },
                     )
-                    DropdownMenuItem(
-                        text = { Text("匯出診斷 Log（${DiagnosticLog.count()} 行）") },
-                        onClick = {
-                            menuOpen = false
-                            scope.launch {
-                                val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-                                val fileName = "contextlens_debug_$stamp.log"
-                                saveJsonToDownloads(ctx, fileName, DiagnosticLog.dump())
-                                    .onSuccess { path ->
-                                        Toast.makeText(ctx, "已儲存診斷 Log：$path", Toast.LENGTH_LONG).show()
-                                    }
-                                    .onFailure { err ->
-                                        Toast.makeText(ctx, "匯出 Log 失敗：${err.message}", Toast.LENGTH_LONG).show()
-                                    }
-                            }
-                        },
-                    )
                     DropdownMenuItem(text = { Text("重新命名") }, onClick = { menuOpen = false; onRename() })
                     DropdownMenuItem(text = { Text("合併到其他聊天室") }, enabled = canMerge, onClick = { menuOpen = false; onMerge() })
                     DropdownMenuItem(text = { Text("刪除聊天室") }, onClick = { menuOpen = false; onDelete() })
@@ -2065,16 +2092,38 @@ private fun SettingsTab(
     cacheCount: Int,
     onTestProfile: suspend (ApiKeyProfile, RuntimeSettings) -> Pair<Boolean, String>,
     onSave: (RuntimeSettings) -> Unit,
-    onClearCache: () -> Unit,
-    onClearLog: () -> Unit,
-    onClearExportedJson: () -> Unit,
+    onSaveSilent: (RuntimeSettings) -> Unit,
+    onExportLog: () -> Unit,
+    onClearSelectedData: (clearLog: Boolean, clearExports: Boolean, clearCache: Boolean, clearHistory: Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val str = LocalAppStrings.current
     var s by remember(initial) { mutableStateOf(initial) }
     var showKeys by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ApiKeyProfile?>(null) }
     var isNewProfile by remember { mutableStateOf(false) }
     var logLineCount by remember { mutableIntStateOf(DiagnosticLog.count()) }
+    var showClearAllDialog by remember { mutableStateOf(false) }
+
+    // Debounced auto-save for text fields (switches/slider/chips already save immediately)
+    LaunchedEffect(
+        s.targetLanguage,
+        s.userNickname,
+        s.fandomName,
+        s.liteModel,
+        s.standardModel,
+        s.strongModel,
+    ) {
+        if (s != initial) {
+            kotlinx.coroutines.delay(450L)
+            onSaveSilent(s)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (s != initial) onSaveSilent(s)
+        }
+    }
 
     fun maskKey(k: String): String {
         val t = k.trim()
@@ -2099,20 +2148,58 @@ private fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // App Interface Language Switcher (繁體中文 / 日本語 / English)
+        Text(str.uiLanguageTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        Text(str.uiLanguageDesc, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            AppLang.entries.forEach { langOpt ->
+                FilterChip(
+                    selected = AppLang.fromCode(s.uiLanguage) == langOpt,
+                    onClick = {
+                        val updated = s.copy(uiLanguage = langOpt.code)
+                        s = updated
+                        onSaveSilent(updated)
+                    },
+                    label = { Text(langOpt.nativeName, fontSize = 13.sp, fontWeight = FontWeight.Medium) },
+                )
+            }
+        }
+
+        // Theme Mode Switcher (System / Light / Dark)
+        Text(str.themeModeTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(
+                "system" to str.themeSystem,
+                "light" to str.themeLight,
+                "dark" to str.themeDark,
+            ).forEach { (modeKey, modeLabel) ->
+                FilterChip(
+                    selected = s.themeMode.equals(modeKey, ignoreCase = true),
+                    onClick = {
+                        val updated = s.copy(themeMode = modeKey)
+                        s = updated
+                        onSaveSilent(updated)
+                    },
+                    label = { Text(modeLabel, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
+                )
+            }
+        }
+
+        HorizontalDivider()
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text("API 金鑰與供應商（${s.apiProfiles.size} 組 · 加密儲存）", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text(str.apiKeysTitle(s.apiProfiles.size), fontWeight = FontWeight.Bold, fontSize = 15.sp)
             if (s.apiProfiles.isNotEmpty()) {
                 TextButton(onClick = { showKeys = !showKeys }) {
-                    Text(if (showKeys) "隱藏金鑰" else "顯示金鑰", fontSize = 11.sp)
+                    Text(if (showKeys) str.hideKeys else str.showKeys, fontSize = 11.sp)
                 }
             }
         }
         Text(
-            text = "可儲存多組供應商（DeepSeek / Qwen / Kimi / OpenAI / Gemini / Anthropic / Fugu / 自訂），點選即切換，系統永遠只會使用你目前選中的那一組。",
+            text = str.apiKeysDesc,
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -2209,90 +2296,179 @@ private fun SettingsTab(
             },
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("＋ 新增 API 金鑰／供應商")
+            Text(str.addApiKeyBtn)
         }
 
         HorizontalDivider()
-        Text("個人化與語言", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        Text(str.personalizationTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         OutlinedTextField(
             value = s.targetLanguage,
             onValueChange = { s = s.copy(targetLanguage = it) },
-            label = { Text("目標語言") },
+            label = { Text(str.targetLanguageLabel) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = s.userNickname,
             onValueChange = { s = s.copy(userNickname = it) },
-            label = { Text("你的暱稱（自動原樣保留，避免誤翻）") },
+            label = { Text(str.nicknameLabel) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = s.fandomName,
             onValueChange = { s = s.copy(fandomName = it) },
-            label = { Text("社群／粉絲名稱（選填）") },
+            label = { Text(str.fandomLabel) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
 
         HorizontalDivider()
-        Text("優化與路由管線", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-        SwitchRow("智慧路由（短句不思考 / 複雜句開啟思考）", s.enableModelRouting) { s = s.copy(enableModelRouting = it) }
-        SwitchRow("韓文撒嬌尾音與連音標準化（省 Token）", s.enableNormalization) { s = s.copy(enableNormalization = it) }
-        SwitchRow("SQLite 本地雜湊快取（避免重複計費）", s.enableHashCache) { s = s.copy(enableHashCache = it) }
-        SwitchRow("本機保留彩色 Emoji（不上傳圖片）", s.preserveEmojis) { s = s.copy(preserveEmojis = it) }
-        SwitchRow("僅翻譯含韓文字元之氣泡", s.requireHangul) { s = s.copy(requireHangul = it) }
-        SwitchRow("譯文氣泡防誤觸（需大幅上下滑才收起譯文）", s.preventAccidentalDismiss) { s = s.copy(preventAccidentalDismiss = it) }
-        SwitchRow("錄影包含翻譯與懸浮球（關閉＝僅錄原畫面）", s.recordIncludeOverlays) { s = s.copy(recordIncludeOverlays = it) }
+        Text(str.pipelineTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        SwitchRow(str.swSmartRouting, s.enableModelRouting) {
+            val u = s.copy(enableModelRouting = it); s = u; onSaveSilent(u)
+        }
+        SwitchRow(str.swNormalization, s.enableNormalization) {
+            val u = s.copy(enableNormalization = it); s = u; onSaveSilent(u)
+        }
+        SwitchRow(str.swHashCache, s.enableHashCache) {
+            val u = s.copy(enableHashCache = it); s = u; onSaveSilent(u)
+        }
+        SwitchRow(str.swPreserveEmojis, s.preserveEmojis) {
+            val u = s.copy(preserveEmojis = it); s = u; onSaveSilent(u)
+        }
+        SwitchRow(str.swRequireHangul, s.requireHangul) {
+            val u = s.copy(requireHangul = it); s = u; onSaveSilent(u)
+        }
+        SwitchRow(str.swAntiDismiss, s.preventAccidentalDismiss) {
+            val u = s.copy(preventAccidentalDismiss = it); s = u; onSaveSilent(u)
+        }
+        SwitchRow(str.swAutoScrollTop, s.autoScrollStopAtTop) {
+            val u = s.copy(autoScrollStopAtTop = it); s = u; onSaveSilent(u)
+        }
+        SwitchRow(str.swRecordOverlays, s.recordIncludeOverlays) {
+            val u = s.copy(recordIncludeOverlays = it); s = u; onSaveSilent(u)
+        }
 
-        Text("滑動視窗上下文則數：${s.contextWindowSize}", fontSize = 13.sp)
+        Text(str.contextWindowLabel(s.contextWindowSize), fontSize = 13.sp)
         Slider(
             value = s.contextWindowSize.toFloat(),
             onValueChange = { s = s.copy(contextWindowSize = it.roundToInt()) },
+            onValueChangeFinished = { onSaveSilent(s) },
             valueRange = 4f..24f,
             steps = 9,
         )
 
-        OutlinedTextField(value = s.liteModel, onValueChange = { s = s.copy(liteModel = it) }, label = { Text("Lite 模型（短句 · reasoning=none）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(value = s.standardModel, onValueChange = { s = s.copy(standardModel = it) }, label = { Text("Standard 模型（一般 · reasoning=none）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        OutlinedTextField(value = s.strongModel, onValueChange = { s = s.copy(strongModel = it) }, label = { Text("Strong 模型（長文／方言／梗）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-        Text("Strong 層思考強度（reasoning_effort）", fontSize = 13.sp)
+        OutlinedTextField(value = s.liteModel, onValueChange = { s = s.copy(liteModel = it) }, label = { Text(str.liteModelLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = s.standardModel, onValueChange = { s = s.copy(standardModel = it) }, label = { Text(str.standardModelLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = s.strongModel, onValueChange = { s = s.copy(strongModel = it) }, label = { Text(str.strongModelLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Text(str.strongEffortLabel, fontSize = 13.sp)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("none", "low", "high").forEach { eff ->
                 FilterChip(
                     selected = s.strongReasoningEffort == eff,
-                    onClick = { s = s.copy(strongReasoningEffort = eff) },
+                    onClick = { val u = s.copy(strongReasoningEffort = eff); s = u; onSaveSilent(u) },
                     label = { Text(eff, fontSize = 12.sp) },
                 )
             }
         }
 
-        Button(
-            onClick = { onSave(s) },
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-        ) {
-            Text("儲存設定", fontWeight = FontWeight.Bold)
-        }
-        OutlinedButton(onClick = onClearCache, modifier = Modifier.fillMaxWidth()) {
-            Text("清除翻譯快取（目前 $cacheCount 筆）")
-        }
+        Text(
+            text = str.autoSaveNotice,
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         OutlinedButton(
             onClick = {
-                onClearLog()
                 logLineCount = DiagnosticLog.count()
+                onExportLog()
             },
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("一鍵清除診斷 Log（目前 $logLineCount 行）")
+            Text(str.exportLogBtn(logLineCount))
         }
         OutlinedButton(
-            onClick = onClearExportedJson,
+            onClick = { showClearAllDialog = true },
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("一鍵清除匯出的 JSON／Log 檔（Download/ContextLens）")
+            Text(
+                str.clearAllDataBtn(cacheCount, logLineCount),
+                fontSize = 12.5.sp,
+                color = MaterialTheme.colorScheme.error,
+            )
         }
         Spacer(Modifier.height(12.dp))
+    }
+
+    if (showClearAllDialog) {
+        var clearLog by remember { mutableStateOf(true) }
+        var clearExports by remember { mutableStateOf(true) }
+        var clearCache by remember { mutableStateOf(false) }
+        var clearHistory by remember { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { showClearAllDialog = false },
+            title = { Text(str.clearAllDialogTitle, fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "請勾選要清除的項目（預設不會刪除聊天室紀錄）：",
+                        fontSize = 12.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { clearLog = !clearLog },
+                    ) {
+                        Checkbox(checked = clearLog, onCheckedChange = { clearLog = it })
+                        Text("診斷 Log（目前 $logLineCount 行）", fontSize = 13.sp)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { clearExports = !clearExports },
+                    ) {
+                        Checkbox(checked = clearExports, onCheckedChange = { clearExports = it })
+                        Text("Download/ContextLens 匯出檔（JSON / Log）", fontSize = 13.sp)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { clearCache = !clearCache },
+                    ) {
+                        Checkbox(checked = clearCache, onCheckedChange = { clearCache = it })
+                        Text("翻譯快取（$cacheCount 筆，清除後會重叫 API）", fontSize = 13.sp)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().clickable { clearHistory = !clearHistory },
+                    ) {
+                        Checkbox(checked = clearHistory, onCheckedChange = { clearHistory = it })
+                        Text(
+                            "全部聊天室歷史紀錄（無法復原）",
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = clearLog || clearExports || clearCache || clearHistory,
+                    onClick = {
+                        showClearAllDialog = false
+                        onClearSelectedData(clearLog, clearExports, clearCache, clearHistory)
+                        if (clearLog) logLineCount = 0
+                    },
+                ) {
+                    Text(str.confirmClear, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllDialog = false }) {
+                    Text(str.cancel)
+                }
+            },
+        )
     }
 
     val editTarget = editingProfile

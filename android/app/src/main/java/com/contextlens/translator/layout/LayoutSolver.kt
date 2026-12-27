@@ -61,6 +61,7 @@ object LayoutSolver {
         minFontRatio: Float = 0.78f,
         maxBubbleWidthRatio: Float = 0.74f,
         minVerticalGapPx: Int = 6,
+        highlightText: String = "",
     ): List<PlacedBubble> {
         if (inputs.isEmpty()) return emptyList()
         val bubbles = inputs.map { it.bubble }
@@ -121,7 +122,7 @@ object LayoutSolver {
                 val (px, py) = padding(fontPx, chatRoi.w)
                 val innerW = max(fontPx * 1.1f, targetW - 2 * px)
                 val emojiRes = emojiReserve(bubble, fontPx)
-                val lines = wrapText(text, innerW, fontPx, measurer, emojiRes)
+                val lines = wrapText(text, innerW, fontPx, measurer, emojiRes, highlightText)
                 val lh = fontPx * 1.24f
                 val contentH = (lines.size - 1) * lh + fontPx * 1.12f
                 if (contentH + 2 * py <= targetH + 1f) {
@@ -133,7 +134,22 @@ object LayoutSolver {
                 return null
             }
 
+            // Prefer keeping the exact 1:1 original bubble size:
+            // 1. Fit at base font inside orig.w
+            // 2. Gently shrink font down to 84% inside orig.w (preserving 1:1 bubble width)
+            // 3. Only if still too wide, expand horizontally up to maxW (respecting timestamp obstacles)
+            // 4. Finally shrink down to minFontRatio if needed
             var chosen: Fit? = tryFit(bubbleBaseFont, orig.w, orig.h)?.copy(w = orig.w)
+            if (chosen == null) {
+                var s = 0.94f
+                val shrinkFirstFloor = max(minFontRatio, 0.84f)
+                while (s >= shrinkFirstFloor - 1e-4f) {
+                    val f = max(minFont, bubbleBaseFont * s)
+                    chosen = tryFit(f, orig.w, orig.h)?.copy(w = orig.w)
+                    if (chosen != null) break
+                    s -= 0.04f
+                }
+            }
             if (chosen == null && maxW > orig.w) {
                 chosen = tryFit(bubbleBaseFont, maxW, orig.h)
             }
@@ -166,7 +182,7 @@ object LayoutSolver {
                 drawW = maxW
                 val (px, py) = padding(finalFont, chatRoi.w)
                 val innerW = max(finalFont * 1.1f, drawW - 2 * px)
-                val wrapped = wrapText(text, innerW, finalFont, measurer, emojiReserve(bubble, finalFont))
+                val wrapped = wrapText(text, innerW, finalFont, measurer, emojiReserve(bubble, finalFont), highlightText)
                 finalLh = finalFont * 1.24f
                 val neededH = ceil((wrapped.size - 1) * finalLh + finalFont * 1.12f + 2 * py).toInt()
                 val safeBot = safeBottomBound(bubble, spanL, spanR, chatRoi, obstacles, later, minVerticalGapPx)
@@ -242,6 +258,7 @@ object LayoutSolver {
                     fromCache = tr.fromCache,
                     emojiPixels = bubble.emojiPixels,
                     emojiSizes = bubble.emojiSizes,
+                    highlightText = highlightText.trim(),
                 )
             )
             placedRects.add(drawRect)
@@ -255,10 +272,11 @@ object LayoutSolver {
         fontSizePx: Float,
         measurer: TextMeasurer,
         trailingReservePx: Float = 0f,
+        indivisibleToken: String = "",
     ): List<String> {
         if (text.isEmpty()) return listOf("")
         val maxW = max(fontSizePx * 1.1f, maxWidthPx)
-        val tokens = tokenize(text.trim())
+        val tokens = tokenize(text.trim(), indivisibleToken.trim())
         val lines = mutableListOf<String>()
         var cur = ""
 
@@ -328,16 +346,25 @@ object LayoutSolver {
         return kept to true
     }
 
-    private fun tokenize(text: String): List<String> {
+    private fun tokenize(text: String, indivisibleToken: String = ""): List<String> {
         val out = mutableListOf<String>()
         val buf = StringBuilder()
         fun flush() { if (buf.isNotEmpty()) { out.add(buf.toString()); buf.setLength(0) } }
-        for (ch in text) {
+        var i = 0
+        while (i < text.length) {
+            if (indivisibleToken.isNotEmpty() && text.startsWith(indivisibleToken, i)) {
+                flush()
+                out.add(indivisibleToken)
+                i += indivisibleToken.length
+                continue
+            }
+            val ch = text[i]
             when {
                 ch == '\n' -> { flush(); out.add("\n") }
                 ch.code < 128 && (ch.isLetterOrDigit() || ch == '\'' || ch == '-' || ch == '_') -> buf.append(ch)
                 else -> { flush(); out.add(ch.toString()) }
             }
+            i++
         }
         flush()
         return out
@@ -349,14 +376,14 @@ object LayoutSolver {
             .map { it.bbox.h }
             .sorted()
         // Use lower-quartile of true 1-line bubbles so tall 2-line bubbles never inflate the font
-        // when their translation collapses to 1 line.
-        val base = if (singles.isNotEmpty()) singles[singles.size / 4] * 0.37f else displayW * 0.037f
-        return base.coerceIn(displayW * 0.028f, displayW * 0.042f).coerceAtLeast(18f)
+        // when their translation collapses to 1 line, matching Bubble's compact native typography.
+        val base = if (singles.isNotEmpty()) singles[singles.size / 4] * 0.34f else displayW * 0.034f
+        return base.coerceIn(displayW * 0.026f, displayW * 0.038f).coerceAtLeast(18f)
     }
 
     private fun padding(fontPx: Float, displayW: Int): Pair<Float, Float> {
-        val px = (displayW * 0.024f).coerceIn(8f, 28f)
-        val py = (fontPx * 0.24f).coerceIn(5f, 18f)
+        val px = (displayW * 0.019f).coerceIn(8f, 22f)
+        val py = (fontPx * 0.22f).coerceIn(4f, 16f)
         return px to py
     }
 

@@ -62,4 +62,33 @@ class GlossaryEngineTest {
         val s2 = TranslationCoordinator.buildCacheKey("fp", "들킴", "", "운동 안 갔지?")
         assertNotEquals(s1, s2)
     }
+
+    @Test
+    fun mergeBundledUpgradeAddsNewTermsWhilePreservingUserCustomizations() {
+        val engine = GlossaryEngine()
+        val saved = com.contextlens.translator.data.GlossaryPack(
+            id = "korean_casual_v1",
+            version = "1.0.0",
+            terms = mapOf(
+                "두쫀쿠" to "使用者自訂義",
+                "커스텀" to "自訂詞",
+            ),
+        )
+        val bundled = com.contextlens.translator.data.GlossaryPack(
+            id = "korean_casual_v1",
+            version = "1.1.0",
+            terms = mapOf(
+                "두쫀쿠" to "預設義",
+                "사첵" to "Soundcheck（演唱會彩排／試音，사운드체크 縮寫）",
+                "돼파" to "豬豬派對／大吃特吃派對（돼지파티 縮寫）",
+            ),
+        )
+
+        val merged = engine.mergeBundledUpgrade(saved, bundled)
+        assertEquals("1.1.0", merged.version)
+        assertEquals("使用者自訂義", merged.terms["두쫀쿠"])
+        assertEquals("自訂詞", merged.terms["커스텀"])
+        assertEquals("Soundcheck（演唱會彩排／試音，사운드체크 縮寫）", merged.terms["사첵"])
+        assertEquals("豬豬派對／大吃特吃派對（돼지파티 縮寫）", merged.terms["돼파"])
+    }
 }

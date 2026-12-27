@@ -16,6 +16,7 @@ object ModelRouter {
     private val DIALECT_CUES = Regex("(카더라|뭐라카노|맞제|그라제|억수로|단디|와 이라노|알았데이|묵어라|하능교|아이가)")
     private val IDIOM_CUES = Regex("(팔랑귀|긴가민가|땅굴|귀가 얇|입이 짧|손이 [크커]|식은 죽|배보다 배꼽|눈에 밟|그림의 떡|발이 넓|김칫국|속을? 버[릴리]|양심 ?없|눈 떠봐야)")
     private val SARCASM_OR_ELLIPSIS = Regex("(\\.{2,}|…)\\s*\\?|맞아요\\?|\\?!|!\\?")
+    private val BENEFACTIVE_OR_CONTEXT_CUES = Regex("(줬어|줘서|줬는데|줬대|주더라|해줬|와줬|사줬|보내줬|불러줬|알려줬|하니까|더니|한텐|한테는|안되세)")
     private val AMBIGUOUS_SHORT = setOf(
         "마자", "마자요", "맞아", "맞아요", "응", "응 안 돼", "응안돼", "그건 돼", "그건됨",
         "들킴", "아니", "아니야", "몰라", "글쎄", "별로", "진짜", "진짜?", "나도", "싫어", "아직", "괜찮아", "그니까",
@@ -54,8 +55,11 @@ object ModelRouter {
         }
 
         if (items.size >= 10) {
-            score += 1
+            score += 2
             reasons.add("large_burst(${items.size})")
+        } else if (items.size >= 4) {
+            score += 2
+            reasons.add("multi_turn_story(${items.size})")
         }
 
         if (hasReply) {
@@ -88,6 +92,10 @@ object ModelRouter {
         if (SARCASM_OR_ELLIPSIS.containsMatchIn(joined)) {
             score += 2
             reasons.add("rhetorical_or_sarcasm")
+        }
+        if (BENEFACTIVE_OR_CONTEXT_CUES.containsMatchIn(joined)) {
+            score += 2
+            reasons.add("benefactive_or_context_dep")
         }
 
         // Long unspaced Hangul run (e.g. '나내일종강파티가술엄청마실꼬야')
